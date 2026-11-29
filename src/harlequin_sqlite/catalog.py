@@ -12,6 +12,7 @@ from harlequin_sqlite.interactions import (
     show_relation_ddl,
     show_select_star,
 )
+from harlequin_sqlite.quoting import quote_identifier_for_completion
 
 if TYPE_CHECKING:
     from harlequin_sqlite.adapter import HarlequinSqliteConnection
@@ -37,6 +38,7 @@ class ColumnCatalogItem(InteractiveCatalogItem["HarlequinSqliteConnection"]):
             label=label,
             type_label=type_label,
             type_name=type_name,
+            completion_value=quote_identifier_for_completion(label),
             connection=parent.connection,
             parent=parent,
             loaded=True,
@@ -90,6 +92,7 @@ class ViewCatalogItem(RelationCatalogItem):
             label=label,
             type_label="v",
             type_name=type_name,
+            completion_value=quote_identifier_for_completion(label),
             connection=parent.connection,
             parent=parent,
         )
@@ -115,6 +118,7 @@ class TableCatalogItem(RelationCatalogItem):
             label=label,
             type_label="t",
             type_name=type_name,
+            completion_value=quote_identifier_for_completion(label),
             connection=parent.connection,
             parent=parent,
         )
@@ -134,6 +138,7 @@ class DatabaseCatalogItem(InteractiveCatalogItem["HarlequinSqliteConnection"]):
             label=label,
             type_label="db",
             type_name="database",
+            completion_value=quote_identifier_for_completion(label),
             connection=connection,
         )
 
