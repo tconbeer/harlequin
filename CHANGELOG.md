@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.
 - With duckdb 2.0, `VARIANT` values now show as the values they hold instead of raw bytes in the Results Viewer.
 - Secrets that contain an escaped quote (`\'` in a connection string, `''` in SQL) are now masked whole instead of leaking the part after the quote ([#1236](https://github.com/tconbeer/harlequin/issues/1236)).
 - For DuckDB, an init script that contains comments no longer fails to connect ([#1244](https://github.com/tconbeer/harlequin/issues/1244)).
+- On Windows, DuckDB and SQLite init scripts (such as `~/.duckdbrc`) are now read as UTF-8, so non-ASCII text in them no longer raises an error or comes out garbled.
 
 ## [2.17.0] - 2026-10-26
 
