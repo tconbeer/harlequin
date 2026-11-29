@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- The Results Viewer now stops fetching at `viewer_max_rows`, preventing oversized query results from exhausting memory. Increase `--viewer-max-rows` or set it to `-1` to change the cap ([#875](https://github.com/tconbeer/harlequin/issues/875)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes

@@ -1645,14 +1645,15 @@ class Harlequin(AppBase):
         cursors: Dict[str, ExecutedStatement] = {}
         ddl_queries: list[str] = []
         statements = [Statement(sql=q, index=i) for i, q in enumerate(message.queries)]
-        # the Run Query Bar's limit is a hard fetch limit, so the true total
-        # stops being knowable and one extra row is what tells the Results
-        # Viewer to say `500 of >500` instead of claiming the 500 was all of it.
-        # `viewer_max_rows` is a soft cap over that fetch and is applied in
-        # _fetch_data, which is why it needs no overflow detection of its own.
-        limit = RowLimit(
-            max_rows=message.limit, detect_overflow=message.limit is not None
-        )
+        # Both limits bound what the Results Viewer fetches. The lower one wins,
+        # and one extra row tells the viewer when the result was cut short.
+        fetch_limits = [
+            configured_limit
+            for configured_limit in (message.limit, self.viewer_max_rows)
+            if configured_limit is not None
+        ]
+        max_rows = min(fetch_limits) if fetch_limits else None
+        limit = RowLimit(max_rows=max_rows, detect_overflow=max_rows is not None)
         # one row per statement, written as the database is asked to run it,
         # so a session that dies mid-fetch keeps the query
         logged: dict[str, int | None] = {}
@@ -1837,10 +1838,8 @@ class Harlequin(AppBase):
         self._tzdata_ready.wait(timeout=TZDATA_WAIT_SECONDS)
         errors: list[tuple[BaseException, str]] = []
         results: Dict[str, ResultSet] = {}
-        # `limit` is the hard limit the queries were executed under, passed back
-        # so the overflow probe row is dropped rather than displayed;
-        # `viewer_max_rows` is the soft cap on top of it, which leaves the
-        # number of rows fetched known exactly.
+        # `limit` includes the viewer cap and the Run Query Bar limit, so a
+        # result larger than either is detected without materializing its rows.
         for id_, executed in cursors.items():
             try:
                 result = results[id_] = fetch(
