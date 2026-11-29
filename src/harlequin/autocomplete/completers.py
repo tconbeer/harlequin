@@ -364,7 +364,11 @@ def _build_children_completions(
             HarlequinCompletion(
                 label=item.label,
                 type_label=item.type_label,
-                value=item.label,
+                value=(
+                    item.completion_value
+                    if item.completion_value is not None
+                    else item.label
+                ),
                 priority=500 + depth,
                 context=context,
             )

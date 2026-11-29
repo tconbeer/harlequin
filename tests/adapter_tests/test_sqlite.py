@@ -212,6 +212,22 @@ def test_get_catalog(tiny_sqlite: Path, small_sqlite: Path) -> None:
                 ]
 
 
+def test_catalog_completion_values_quote_required_identifiers() -> None:
+    conn = HarlequinSqliteAdapter([]).connect()
+    conn.execute('create table "order" ("my column" text, ordinary text, "a""b" text)')
+
+    (database_item,) = conn.get_catalog().items
+    assert isinstance(database_item, InteractiveCatalogItem)
+    (table_item,) = database_item.fetch_children()
+    assert isinstance(table_item, InteractiveCatalogItem)
+    columns = {item.label: item for item in table_item.fetch_children()}
+
+    assert table_item.completion_value == '"order"'
+    assert columns["my column"].completion_value == '"my column"'
+    assert columns["ordinary"].completion_value is None
+    assert columns['a"b'].completion_value == '"a""b"'
+
+
 def test_catalog_items_carry_sqlites_own_type_names(tmp_path: Path) -> None:
     """The declared type, which sqlite keeps verbatim -- and None for a column
     declared without one, since an empty string is not a type."""
