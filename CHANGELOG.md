@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-11-25
+
 ### Bug Fixes
 
 - For SQLite, the Data Catalog's **Describe** action now inserts a query that runs, and **Show DDL** shows the right DDL for tables and views in an attached database.
@@ -13,6 +15,7 @@ All notable changes to this project will be documented in this file.
 - For DuckDB, `BIGNUM` (formerly `VARINT`) values now show as integers instead of raw bytes in the Results Viewer ([#1214](https://github.com/tconbeer/harlequin/issues/1214)).
 - With duckdb 2.0, `VARIANT` values now show as the values they hold instead of raw bytes in the Results Viewer.
 - Secrets that contain an escaped quote (`\'` in a connection string, `''` in SQL) are now masked whole instead of leaking the part after the quote ([#1236](https://github.com/tconbeer/harlequin/issues/1236)).
+- For DuckDB, an init script that contains comments no longer fails to connect ([#1244](https://github.com/tconbeer/harlequin/issues/1244)).
 - On Windows, DuckDB and SQLite init scripts (such as `~/.duckdbrc`) are now read as UTF-8, so non-ASCII text in them no longer raises an error or comes out garbled.
 
 ## [2.17.0] - 2026-10-26
@@ -1184,7 +1187,8 @@ All notable changes to this project will be documented in this file.
 
 - Use the DuckDB CLI.
 
-[unreleased]: https://github.com/tconbeer/harlequin/compare/2.17.0...HEAD
+[unreleased]: https://github.com/tconbeer/harlequin/compare/2.18.0...HEAD
+[2.18.0]: https://github.com/tconbeer/harlequin/compare/2.17.0...2.18.0
 [2.17.0]: https://github.com/tconbeer/harlequin/compare/2.16.2...2.17.0
 [2.16.2]: https://github.com/tconbeer/harlequin/compare/2.16.1...2.16.2
 [2.16.1]: https://github.com/tconbeer/harlequin/compare/2.16.0...2.16.1
