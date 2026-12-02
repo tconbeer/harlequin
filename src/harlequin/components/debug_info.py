@@ -310,13 +310,10 @@ class DebugInfoScreen(HarlequinModal[None]):
         self.set_focus(self.query_one("#collapsible-harlequin-details"))
 
     def move_focus(self, direction: int) -> None:
-        focusables = [
-            self.query_one("#collapsible-harlequin-details"),
-            self.query_one("#collapsible-full-config"),
-            self.query_one("#collapsible-adapter-details"),
-            self.query_one("#collapsible-client-adapter-details"),
-            self.query_one("#collapsible-adapter-options"),
-        ]
+        # Only collapsibles that can be focused right now, in DOM order.
+        focusables = [w for w in self.focus_chain if isinstance(w, Collapsible)]
+        if not focusables:
+            return
         current = self.focused
         try:
             idx = focusables.index(current)  # type: ignore[arg-type]
@@ -330,11 +327,11 @@ class DebugInfoScreen(HarlequinModal[None]):
             self.dismiss()
             event.stop()
         elif event.key == "pageup":
-            container = self.query_one("#modal_outer")
+            container = self.query_one("#debug_info_scroll", VerticalScroll)
             container.scroll_page_up()
             event.stop()
         elif event.key == "pagedown":
-            container = self.query_one("#modal_outer")
+            container = self.query_one("#debug_info_scroll", VerticalScroll)
             container.scroll_page_down()
             event.stop()
 
