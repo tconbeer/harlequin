@@ -5,7 +5,7 @@ from contextlib import suppress
 from itertools import cycle, zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Sequence
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from harlequin.adapter import HarlequinAdapter, HarlequinConnection, HarlequinCursor
 from harlequin.autocomplete.completion import HarlequinCompletion
@@ -412,6 +412,28 @@ class HarlequinSqliteConnection(HarlequinConnection):
         raise NotImplementedError
 
 
+def _with_mode(uri: str, mode: str) -> str:
+    """Add mode to a SQLite file: URI, or raise if it sets a different mode."""
+    # SQLite ignores a query string that follows a fragment (sqlite.org/uri.html).
+    uri = uri.split("#", 1)[0]
+    query = uri.partition("?")[2]
+    uri_modes = [
+        value
+        for name, value in parse_qsl(query, keep_blank_values=True)
+        if name == "mode"
+    ]
+    if any(uri_mode != mode for uri_mode in uri_modes):
+        raise HarlequinConnectionError(
+            f"The connection string {uri} sets a mode that conflicts with mode={mode}.",
+            title="SQLite couldn't connect to your database.",
+        )
+    if uri_modes:
+        return uri
+    if query:
+        return f"{uri}&mode={mode}"
+    return f"{uri.removesuffix('?')}?mode={mode}"
+
+
 class HarlequinSqliteAdapter(HarlequinAdapter):
     ADAPTER_OPTIONS: list[HarlequinAdapterOption] | None = SQLITE_OPTIONS
     COPY_FORMATS: list[HarlequinCopyFormat] | None = None
@@ -485,12 +507,12 @@ class HarlequinSqliteAdapter(HarlequinAdapter):
             raise HarlequinConnectionError(
                 "Cannot specify readonly flag and a connection mode."
             )
-        elif self.read_only:
-            mode_str = "?mode=ro"
-        elif self.mode is not None:
-            mode_str = f"?mode={self.mode}"
+        mode: str | None
+        if self.read_only:
+            mode = "ro"
         else:
-            mode_str = ""
+            mode = self.mode
+        mode_str = f"?mode={mode}" if mode is not None else ""
 
         # build db strings
         db_uris: list[str] = []
@@ -500,7 +522,7 @@ class HarlequinSqliteAdapter(HarlequinAdapter):
                 db_uris.append(s)
                 db_names.append("memory")
             elif s.startswith("file:"):
-                db_uris.append(s)
+                db_uris.append(_with_mode(s, mode) if mode is not None else s)
                 db_names.append(Path(unquote(urlparse(s).path)).stem)
             else:
                 try:
