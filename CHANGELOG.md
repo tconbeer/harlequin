@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Features
+
+- Adds a `sqlite-ssh` extra for installing the SQLite over SSH adapter (`pip install 'harlequin[sqlite-ssh]'`) and querying SQLite databases on remote hosts.
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes
