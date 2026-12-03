@@ -1927,6 +1927,9 @@ postgres = [
 s3 = [
     { name = "boto3" },
 ]
+sqlite-ssh = [
+    { name = "harlequin-sqlite-ssh" },
+]
 trino = [
     { name = "harlequin-trino" },
 ]
@@ -1977,6 +1980,7 @@ requires-dist = [
     { name = "harlequin-nebulagraph", marker = "extra == 'nebulagraph'" },
     { name = "harlequin-odbc", marker = "extra == 'odbc'" },
     { name = "harlequin-postgres", marker = "extra == 'postgres'" },
+    { name = "harlequin-sqlite-ssh", marker = "extra == 'sqlite-ssh'" },
     { name = "harlequin-trino", marker = "extra == 'trino'" },
     { name = "msgspec", specifier = ">=0.19,<1" },
     { name = "platformdirs", specifier = ">=3.10,<5.0" },
@@ -1993,7 +1997,7 @@ requires-dist = [
     { name = "tree-sitter-sql", specifier = ">=0.3.11,<0.4" },
     { name = "wcwidth", specifier = ">=0.9.1,<0.10" },
 ]
-provides-extras = ["s3", "postgres", "mysql", "odbc", "bigquery", "trino", "databricks", "adbc", "cassandra", "nebulagraph", "chdb"]
+provides-extras = ["s3", "postgres", "mysql", "odbc", "bigquery", "trino", "databricks", "adbc", "cassandra", "nebulagraph", "chdb", "sqlite-ssh"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2148,6 +2152,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/63/19/09937776647585e0e9bb58f8f99d63159ad1b32bc52cf096fccf263806b7/harlequin_postgres-1.6.0.tar.gz", hash = "sha256:48608904f81622493ff24f705b945ee4ff95c7b315d5c9fc81d9058204bc2104", size = 28004, upload-time = "2026-10-27T21:07:38.706Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/0e/34/c328b93fda670b381e44c49a1d56765c2b74b7a8c785a08f811065dddd83/harlequin_postgres-1.6.0-py3-none-any.whl", hash = "sha256:cfc75fe41711b0f8cd84511477e1751b7e0d9c3ef24a1fca5a7fd2bf51ec8c94", size = 27030, upload-time = "2026-10-27T21:07:37.388Z" },
+]
+
+[[package]]
+name = "harlequin-sqlite-ssh"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "harlequin" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/73/77b73ef3b9d3e9ee8dbf4464322319c4338e03a13efa94cadaf4a5e607f4/harlequin_sqlite_ssh-0.1.0.tar.gz", hash = "sha256:a138b4a696324f586312f01223814b50b4a561824c8e51ce86b9447986f09b4c", size = 59527, upload-time = "2026-12-03T07:25:39.913Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/91/6a/929da22b7f399ea71641c77d6a50bc7c44eaa7962144c880ded3588755f2/harlequin_sqlite_ssh-0.1.0-py3-none-any.whl", hash = "sha256:be9b19ff9e65122187ce095516cc3f0f1ac04a758022ce4549b68ba45398bf8d", size = 37327, upload-time = "2026-12-03T07:25:38.783Z" },
 ]
 
 [[package]]
