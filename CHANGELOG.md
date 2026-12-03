@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- For SQLite, `--read-only` and `--mode` now also apply to connection strings that are `file:` URIs; a URI that sets a conflicting `mode` is refused ([#1254](https://github.com/tconbeer/harlequin/issues/1254)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes
