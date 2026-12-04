@@ -740,6 +740,7 @@ def config_file(tmp_path: Path) -> Path:
         "conn_str = [ ':memory:' ]\n"
         "no_init = true\n"
         "theme = 'fruity'\n"
+        "code_editor = 'vim'\n"
         "locale = 'de_DE.UTF-8'\n"
         "viewer_max_rows = 7\n"
         "limit = 3\n"

@@ -19,6 +19,7 @@ from harlequin.config import (
     load_profile_and_keymaps,
     sluggify_option_name,
 )
+from harlequin.core_options import DEFAULT_CODE_EDITOR, VALID_CODE_EDITORS
 from harlequin.exception import HarlequinWizardError, pretty_print_error
 from harlequin.options import AbstractOption, ListOption
 from harlequin.plugins import load_adapter_plugins, load_keymap_plugins
@@ -79,6 +80,13 @@ def _wizard(config_path: Path | None) -> None:
         message="What theme should this profile use?",
         choices=sorted(VALID_THEMES.keys()),
         default=selected_profile.get("theme", "harlequin"),
+        style=HARLEQUIN_QUESTIONARY_STYLE,
+    ).unsafe_ask()
+
+    code_editor = questionary.select(
+        message="What code editor should this profile use?",
+        choices=list(VALID_CODE_EDITORS),
+        default=selected_profile.get("code_editor", DEFAULT_CODE_EDITOR),
         style=HARLEQUIN_QUESTIONARY_STYLE,
     ).unsafe_ask()
 
@@ -182,6 +190,7 @@ def _wizard(config_path: Path | None) -> None:
         "theme": theme,
         "viewer_max_rows": viewer_max_rows,
         "keymap_name": keymap_name,
+        "code_editor": code_editor,
     }
 
     if limit is not None and limit >= 0:
