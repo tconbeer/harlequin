@@ -1,17 +1,19 @@
+import asyncio
 import sys
 from contextlib import suppress
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, NamedTuple
 from unittest.mock import MagicMock
 
 import pytest
-from textual.pilot import Pilot
 from textual.widgets import Input
-from textual.widgets._tree import TreeNode
 from textual.worker import WorkerCancelled
 
 from harlequin.app import Harlequin
 from harlequin.autocomplete import HarlequinCompletion
-from harlequin.catalog import CatalogItem
+
+
+class MockS3Object(NamedTuple):
+    key: str
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +50,7 @@ def no_use_catalog_cache(
     if "use_cache" in request.keywords:
         return
     monkeypatch.setattr("harlequin.app.get_catalog_cache", lambda *_: None)
-    monkeypatch.setattr("harlequin.app.update_catalog_cache", lambda *_: None)
+    monkeypatch.setattr("harlequin.app.update_catalog_cache", lambda *_, **__: None)
 
 
 @pytest.fixture(autouse=True)
@@ -181,40 +183,42 @@ def mock_pyperclip(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     return mock
 
 
+_WORKER_HANDOFFS = 8
+"""How many times a worker may hand off to another before the wait gives up.
+
+The query path is two (`_execute_query` then `_fetch_data`); the ceiling is
+there so a worker that restarts itself cannot hang the suite.
+"""
+
+_PUMP_TICKS = 4
+"""Event-loop turns to give the message pump between passes."""
+
+
 @pytest.fixture
 def wait_for_workers() -> Callable[[Harlequin], Awaitable[None]]:
     async def wait_for_filtered_workers(app: Harlequin) -> None:
-        filtered_workers = [
-            w for w in app.workers if w.name != "_database_tree_background_loader"
-        ]
-        if filtered_workers:
+        """Wait until no worker but the catalog's background loader is running.
+
+        In a loop, because a worker's result is delivered as a message and the
+        handler for it starts the next one: `_execute_query` posts
+        `QueriesExecuted`, whose handler starts `_fetch_data`. Waiting on the
+        set once returns before the second one exists, which is only invisible
+        while every worker is fast.
+        """
+        for _ in range(_WORKER_HANDOFFS):
+            filtered_workers = [
+                w for w in app.workers if w.name != "_database_tree_background_loader"
+            ]
+            if not filtered_workers:
+                return
             with suppress(WorkerCancelled):
                 await app.workers.wait_for_complete(filtered_workers)
+            # let the message carrying the result be handled, so that a worker
+            # it starts is in the set the next pass reads
+            for _ in range(_PUMP_TICKS):
+                await asyncio.sleep(0)
 
     return wait_for_filtered_workers
-
-
-@pytest.fixture
-def expand_catalog_node() -> Callable[[Pilot, TreeNode[CatalogItem]], Awaitable[None]]:
-    """Expand a catalog node and wait until its real children are rendered.
-
-    The catalog shows a "loading…" placeholder child as soon as an unloaded node
-    is expanded, so waiting on `node.children` alone returns before the adapter
-    has answered.
-    """
-
-    async def expand(pilot: Pilot, node: TreeNode[CatalogItem]) -> None:
-        node.expand()
-        while True:
-            data = node.data
-            if data is None or (
-                getattr(data, "loaded", True)
-                and len(node.children) == len(data.children)
-            ):
-                return
-            await pilot.pause()
-
-    return expand
 
 
 @pytest.fixture
@@ -228,3 +232,26 @@ def transaction_button_visible() -> Callable[[Harlequin], bool]:
         )
 
     return fn
+
+
+@pytest.fixture
+def mock_boto3(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Replace boto3 with a mock whose one bucket, my-bucket, holds three objects."""
+    mock_boto3 = MagicMock(name="mock_boto3")
+    mock_s3 = MagicMock(name="mock_s3")
+    mock_boto3.resource.return_value = mock_s3
+    mock_bucket = MagicMock(name="mock_bucket")
+    mock_bucket.name = "my-bucket"
+    mock_s3.Bucket.return_value = mock_bucket
+    mock_s3.buckets.all.return_value = [mock_bucket]
+    objects = [
+        MockS3Object(key="one/alpha/foo.csv"),
+        MockS3Object(key="one/bravo/bar.csv"),
+        MockS3Object(key="two/apple/baz/qux.csv"),
+    ]
+    mock_bucket.objects.all.return_value = objects
+    mock_bucket.objects.filter.return_value = objects
+
+    monkeypatch.setattr("harlequin.components.data_catalog.boto3", mock_boto3)
+    monkeypatch.setattr("harlequin.components.data_catalog.s3_tree.boto3", mock_boto3)
+    return mock_boto3

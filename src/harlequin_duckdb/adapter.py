@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -40,6 +42,17 @@ if TYPE_CHECKING:
     from textual_fastdatatable.backend import AutoBackendType
 
 IN_MEMORY_CONN_STR = (":memory:",)
+
+_RESOURCE_IN_USE: type[Exception] | None = getattr(
+    duckdb, "ResourceInUseException", None
+)
+"""What duckdb 2 raises for a call on a connection another thread is using."""
+
+_BUSY_TIMEOUT_SECONDS = 5.0
+"""How long a query waits for an interrupted one to give up the connection."""
+
+_LIST_OR_ARRAY_SUFFIX = re.compile(r"\[\d*\]$")
+"""How duckdb ends the name of a LIST or ARRAY type."""
 
 _LIKE_ESCAPE = "\\"
 """What escapes a LIKE metacharacter in a term the caller typed."""
@@ -155,14 +168,15 @@ class DuckDbCursor(HarlequinCursor):
 
     def fetchone(self) -> tuple | None:
         try:
-            result = self.relation.fetchone()
+            # duckdb 2 relations have no fetchone(), since every read reruns them.
+            rows = self.relation.limit(1).fetchall()
         except duckdb.InterruptException:
             return None
         except duckdb.Error as e:
             raise HarlequinQueryError(
                 msg=str(e), title="DuckDB raised an error when running your query:"
             ) from e
-        return result
+        return rows[0] if rows else None
 
 
 class DuckDbConnection(HarlequinConnection):
@@ -174,6 +188,7 @@ class DuckDbConnection(HarlequinConnection):
 
     COLUMN_TYPE_MAPPING = {
         "SQLNULL": "\\n",
+        '"NULL"': "\\n",
         "BOOLEAN": "t/f",
         "TINYINT": "#",
         "UTINYINT": "u#",
@@ -184,6 +199,9 @@ class DuckDbConnection(HarlequinConnection):
         "BIGINT": "##",
         "UBIGINT": "u##",
         "HUGEINT": "###",
+        "UHUGEINT": "u###",
+        "BIGNUM": "###",
+        "VARINT": "###",
         "UUID": "uid",
         "FLOAT": "#.#",
         "DOUBLE": "#.#",
@@ -193,10 +211,15 @@ class DuckDbConnection(HarlequinConnection):
         "TIMESTAMP_NS": "ts",
         "TIMESTAMP_S": "ts",
         "TIME": "t",
+        "TIME_NS": "t",
         "TIME_TZ": "ttz",
+        "TIME WITH TIME ZONE": "ttz",
         "TIMESTAMP_TZ": "ttz",
+        "TIMESTAMPTZ_NS": "ttz",
         "TIMESTAMP WITH TIME ZONE": "ttz",
         "VARCHAR": "s",
+        "JSON": "{j}",
+        "ENUM": "enum",
         "BLOB": "0b",
         "BIT": "010",
         "INTERVAL": "|-|",
@@ -204,7 +227,24 @@ class DuckDbConnection(HarlequinConnection):
         "DECIMAL": "#.#",
         "REAL": "#.#",
         "STRUCT": "{}",
+        "TUPLE": "{}",
+        "VARIANT": "var",
         "MAP": "{m}",
+        "UNION": "uni",
+        # the spatial extension's types. WKB_BLOB is bytes and shows as bytes;
+        # the rest are geometry, whether stored as a blob or as a struct of
+        # doubles, and the label says so rather than what holds it.
+        "GEOMETRY": "geo",
+        "POINT_2D": "geo",
+        "POINT_3D": "geo",
+        "POINT_4D": "geo",
+        "LINESTRING_2D": "geo",
+        "LINESTRING_3D": "geo",
+        "POLYGON_2D": "geo",
+        "POLYGON_3D": "geo",
+        "BOX_2D": "geo",
+        "BOX_2DF": "geo",
+        "WKB_BLOB": "0b",
     }
 
     UNKNOWN_TYPE = "?"
@@ -215,7 +255,7 @@ class DuckDbConnection(HarlequinConnection):
 
     def execute(self, query: str) -> DuckDbCursor | None:
         try:
-            rel = self.conn.sql(query)
+            rel = self._sql(query)
         except duckdb.InterruptException:
             return None
         except duckdb.Error as e:
@@ -224,13 +264,34 @@ class DuckDbConnection(HarlequinConnection):
                 title="DuckDB raised an error when compiling or running your query:",
             ) from e
 
-        if rel is not None:
-            return DuckDbCursor(conn=self, relation=rel)
-        else:
+        # duckdb 2 returns a relation over a statement's status (a `Count` or
+        # `Success` column) where 1.x returned None, and keeps only privately
+        # whether the statement returned rows of its own.
+        if rel is None or getattr(rel, "_return_type", "query_result") != (
+            "query_result"
+        ):
             return None
+        return DuckDbCursor(conn=self, relation=rel)
 
     def cancel(self) -> None:
         self.conn.interrupt()
+
+    def _sql(self, query: str) -> duckdb.DuckDBPyRelation | None:
+        """`query` as a relation, interrupting a query another thread is running.
+
+        duckdb 2 refuses a call while another thread uses the connection rather
+        than waiting, so a query submitted while one runs replaces it, as in 1.x.
+        """
+        deadline = time.monotonic() + _BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                return self.conn.sql(query)
+            except duckdb.Error as e:
+                busy = _RESOURCE_IN_USE is not None and isinstance(e, _RESOURCE_IN_USE)
+                if not busy or time.monotonic() > deadline:
+                    raise
+                self.conn.interrupt()
+                time.sleep(0.01)
 
     def get_catalog(self) -> Catalog:
         catalog_items: list[CatalogItem] = []
@@ -314,9 +375,9 @@ class DuckDbConnection(HarlequinConnection):
         cur = self.conn.cursor()
         escaped = text.replace("'", "''")
         try:
-            (parsed,) = cur.sql(  # type: ignore
+            [(parsed,)] = cur.execute(
                 f"select json_serialize_sql('{escaped}')"
-            ).fetchone()
+            ).fetchall()
         except HarlequinQueryError:
             return ""
         result = json.loads(parsed)
@@ -402,9 +463,10 @@ class DuckDbConnection(HarlequinConnection):
         to check class members. So we just convert to a string and split
         complex types on their first paren to match our dictionary.
         """
-        base_type = str(native_type).split("(")[0].split("[")[0]
+        type_name = str(native_type)
+        base_type = type_name.split("(")[0].split("[")[0]
         short_base_type = cls.COLUMN_TYPE_MAPPING.get(base_type, cls.UNKNOWN_TYPE)
-        if str(native_type).endswith("[]"):
+        if _LIST_OR_ARRAY_SUFFIX.search(type_name):
             return f"[{short_base_type}]"
         else:
             return short_base_type
@@ -513,15 +575,22 @@ class DuckDbAdapter(HarlequinAdapter):
 
         msg = ""
         if self.init_path is not None and not self.no_init:
+            # deferred so importing the adapter loads no SQL grammar
+            from harlequin.statements import split
+
             init_script = self._read_init_script(self.init_path)
             try:
                 count = 0
                 for command in self._split_script(init_script):
-                    rewritten_command = self._rewrite_init_command(command)
-                    for cmd in rewritten_command.split(";"):
-                        if cmd.strip():
-                            connection.execute(cmd)
-                            count += 1
+                    rewritten_command = self._rewrite_init_command(command, connection)
+                    for statement in split(rewritten_command):
+                        result = connection.execute(statement.sql)
+                        # duckdb returns None for a comment-only statement
+                        if result is None:
+                            continue
+                        # duckdb 2 refuses queries while a result is unread
+                        result.fetchall()
+                        count += 1
             except duckdb.Error as e:
                 msg = f"Attempted to execute script at {self.init_path}\n{e}"
                 raise HarlequinConnectionError(
@@ -567,13 +636,27 @@ Connected to database `{primary_db}`
         return [command.strip() for command in commands if command]
 
     @staticmethod
-    def _rewrite_dot_open(command: str) -> str:
+    def _rewrite_dot_open(command: str, connection: duckdb.DuckDBPyConnection) -> str:
         """
         Rewrites .open command into its SQL equivalent.
+
+        A bare `.open` attaches a fresh in-memory database under a name no
+        attached database has, since the one it would replace cannot be closed.
         """
         args = command.split()[1:]
         if not args:
-            return "attach ':memory:'; use memory;"
+            taken_names = {
+                database_name.lower()
+                for (database_name,) in connection.execute(
+                    "select database_name from duckdb_databases()"
+                ).fetchall()
+            }
+            in_memory_name = "memory"
+            suffix = 0
+            while in_memory_name in taken_names:
+                suffix += 1
+                in_memory_name = f"memory_{suffix}"
+            return f"attach ':memory:' as {in_memory_name}; use {in_memory_name};"
         else:
             # --readonly is only supported option
             if len(args) == 2 and args[0] == "--readonly":
@@ -586,7 +669,9 @@ Connected to database `{primary_db}`
             return f"attach '{db_path}'{option} as {db_path.stem}; use {db_path.stem};"
 
     @classmethod
-    def _rewrite_init_command(cls, command: str) -> str:
+    def _rewrite_init_command(
+        cls, command: str, connection: duckdb.DuckDBPyConnection
+    ) -> str:
         """
         DuckDB init scripts can contain dot commands, which can only be executed
         by the CLI, not the python API. Here, we rewrite some common ones into
@@ -595,6 +680,6 @@ Connected to database `{primary_db}`
         if not command.startswith("."):
             return command
         elif command.startswith(".open"):
-            return cls._rewrite_dot_open(command)
+            return cls._rewrite_dot_open(command, connection)
         else:
             return ""

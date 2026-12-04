@@ -20,5 +20,19 @@ keys="d"
 action="results_viewer.cursor_right"
 key_display="➡"
 
+[[keymaps.alt_keys]]
+keys="alt+n"
+action="code_editor.new_buffer"
+
+[[keymaps.word_keys]]
+keys="ctrl+w"
+action="code_editor.delete_word_left"
+
 [profiles.more_keys]
 keymap_name=["vscode", "more_arrows"]
+
+[profiles.alt_keys]
+keymap_name=["vscode", "alt_keys"]
+
+[profiles.word_keys]
+keymap_name=["vscode", "word_keys"]

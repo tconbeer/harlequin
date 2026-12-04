@@ -4,6 +4,7 @@ from harlequin.components.debug_info import DebugInfoScreen
 from harlequin.components.export_screen import ExportScreen, export_callback
 from harlequin.components.help_screen import HelpScreen
 from harlequin.components.history_screen import HistoryScreen
+from harlequin.components.keys_panel import KeysPanel
 from harlequin.components.results_viewer import ResultsTable, ResultsViewer
 from harlequin.components.run_query_bar import RunQueryBar
 from harlequin.components.text_modal import CellViewModal, ErrorModal, TextModal
@@ -25,6 +26,7 @@ __all__ = [
     "DataCatalog",
     "HarlequinTree",
     "HistoryScreen",
+    "KeysPanel",
     "TextModal",
     "VimStatusBar",
 ]

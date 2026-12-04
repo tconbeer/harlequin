@@ -320,6 +320,16 @@ You can also use `--stats` and `jq` together to error on a truncated query:
 hsql --limit -1 -c "select 1" --csv -o data.csv --stats 2>&1 | jq -e '.truncated | not' > /dev/null
 ```
 
+> [!TIP]
+> A script or agent that runs many invocations against the same database can
+> hold one connection open instead of reconnecting for each one.
+> `hsql --serve dev -P dev` runs a session named `dev`, and
+> `hsql --session dev -c "..."` (or `HSQL_SESSION=dev`) sends invocations to
+> it, which answer in milliseconds. A session is state rather than a cache:
+> temp tables, settings and open transactions survive from one invocation to
+> the next. POSIX only; see
+> [warm sessions](https://harlequin.sh/docs/hsql/sessions).
+
 ## Running Safely
 
 Two options bound what an invocation can do, and hsql refuses to run at all if the adapter cannot enforce them.
@@ -374,12 +384,12 @@ Neither connects to a database, both write JSON to stdout, and `-a NAME` narrows
 
 ## Installing the Agent Skill
 
-hsql ships an [Agent Skill](https://agentskills.io) that teaches an agent how to drive it: ask before you assume, keep credentials off the command line, read the catalog before writing SQL, watch the 500-row limit, branch on the exit code, and hand off to `harlequin` when a human should drive. `hsql --skill` installs it, with no network and matched to the version you have:
+hsql ships an [Agent Skill](https://agentskills.io) that teaches an agent how to drive it: ask before you assume, keep credentials off the command line, read the catalog before writing SQL, consider a warm session, watch the 500-row limit, branch on the exit code, and hand off to `harlequin` when a human should drive. `hsql --skill` installs it, with no network and matched to the version you have:
 
 ```bash
 $ hsql --skill -o ~/.claude/skills/hsql/          # for you, in every project
 $ hsql --skill -o .claude/skills/hsql/            # for this repo, committed with it
-note: wrote 5 files to .claude/skills/hsql: SKILL.md, references/config.md, references/queries.md, references/scripting.md, references/troubleshooting.md
+note: wrote 6 files to .claude/skills/hsql: SKILL.md, references/config.md, references/queries.md, references/scripting.md, references/sessions.md, references/troubleshooting.md
 ```
 
 With no `-o`, `hsql --skill` writes `SKILL.md` to stdout, so you can read it before you install it.

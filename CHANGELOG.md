@@ -4,18 +4,105 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.18.0] - 2026-11-25
+
+### Bug Fixes
+
+- For SQLite, the Data Catalog's **Describe** action now inserts a query that runs, and **Show DDL** shows the right DDL for tables and views in an attached database.
+- For DuckDB, a bare `.open` in an init script no longer fails when the main database is in-memory ([#1207](https://github.com/tconbeer/harlequin/issues/1207)).
+- For DuckDB, more column types (such as `ENUM`, `JSON` and `UNION`) now have a type label instead of `?`, and `ARRAY` columns are labeled as lists ([#1207](https://github.com/tconbeer/harlequin/issues/1207)).
+- For DuckDB, nanosecond values like `TIMESTAMP_NS` no longer crash the Results Viewer; they show to the microsecond, and infinite timestamps show as ∞ ([#1207](https://github.com/tconbeer/harlequin/issues/1207)).
+- For DuckDB, `BIGNUM` (formerly `VARINT`) values now show as integers instead of raw bytes in the Results Viewer ([#1214](https://github.com/tconbeer/harlequin/issues/1214)).
+- With duckdb 2.0, `VARIANT` values now show as the values they hold instead of raw bytes in the Results Viewer.
+- Secrets that contain an escaped quote (`\'` in a connection string, `''` in SQL) are now masked whole instead of leaking the part after the quote ([#1236](https://github.com/tconbeer/harlequin/issues/1236)).
+- For DuckDB, an init script that contains comments no longer fails to connect ([#1244](https://github.com/tconbeer/harlequin/issues/1244)).
+
+## [2.17.0] - 2026-10-26
+
+### Features
+
+- Press `ctrl+g` in the Results Viewer to jump to a column by name, with fuzzy matching, while keeping the current row. The command palette also offers **Jump to Column**.
+
+### Bug Fixes
+
+- Running selected text or showing a table's DDL no longer crashes with duckdb 2.0 installed ([#1204](https://github.com/tconbeer/harlequin/issues/1204)).
+- With duckdb 2.0, statements like `create table` and `set` no longer open an empty result tab or make `hsql` print a `Count` or `Success` table, and running a query while another is still running replaces it instead of raising an error.
+- Exporting to ORC no longer fails on a column that holds only `NULL`.
+
+## [2.16.2] - 2026-10-18
+
+### Features
+
+- The command palette (`ctrl+p`) now lists Harlequin's own commands, each with its key, and matches Harlequin's look ([#223](https://github.com/tconbeer/harlequin/issues/223)).
+- New bindable actions: `change_theme`, `code_editor.close_all_buffers`, `toggle_transaction_mode`, `commit_transaction`, and `rollback_transaction` ([#223](https://github.com/tconbeer/harlequin/issues/223)).
+- The command palette's **Show Files** and **Show S3** commands (bindable as `show_files` and `show_s3`) add the Data Catalog's Files or S3 tab, or point it at a different directory or bucket, without restarting Harlequin ([#223](https://github.com/tconbeer/harlequin/issues/223)).
+- The footer shows the command palette's key, `^p Commands`, and the palette can be bound to any key as `command_palette` ([#223](https://github.com/tconbeer/harlequin/issues/223)).
+
+### Bug Fixes
+
+- The focused button in confirmation dialogs is now readable.
+- The Limit checkbox no longer sometimes starts checked, limiting queries to 500 rows, when no limit is configured ([#1190](https://github.com/tconbeer/harlequin/issues/1190)).
+- `hsql` no longer prints a connection-pool error at exit when querying Postgres on Python 3.14 ([#1188](https://github.com/tconbeer/harlequin/issues/1188)).
+
+## [2.16.1] - 2026-10-01
+
+### Bug Fixes
+
+- Keymap bindings for the Query Editor's text-editing actions, like `code_editor.delete_word_left`, now take effect; they were silently ignored before.
+
+## [2.16.0] - 2026-09-29
+
+### Features
+
+- DuckDB geometry columns now show as text, like `POINT (-117.93367 34.34613)`, instead of as raw bytes, in the Results Viewer and everywhere else; the spatial extension's types also get a `geo` label in the Data Catalog ([#302](https://github.com/tconbeer/harlequin/issues/302)).
+- Press `F7` (bindable as `toggle_keys_panel`) to show or hide the Keys panel, which is restyled to match Harlequin's other panels and can now be focused and scrolled ([#753](https://github.com/tconbeer/harlequin/issues/753)).
+
+### Bug Fixes
+
+- Fixes a crash when closing an error modal. A lost connection (e.g., a closed SSH tunnel) now shows one Data Catalog error instead of one for every node Harlequin tried to load ([#1171](https://github.com/tconbeer/harlequin/issues/1171)).
+
+### Refactoring
+
+- Harlequin and `hsql` now declare their own CLI options in one place, where each option also says which command takes it and how it may be used ([#1145](https://github.com/tconbeer/harlequin/issues/1145)).
+
+## [2.15.0] - 2026-09-16
+
+### Features
+
+- Adds a `chdb` extra for installing the chDB adapter (`pip install 'harlequin[chdb]'`) and querying local ClickHouse databases ([#1144](https://github.com/tconbeer/harlequin/issues/1144)).
+- Harlequin's Query History (`F8`) now shows the queries hsql ran against the same database, and keeps them when a session ends without a clean quit ([#429](https://github.com/tconbeer/harlequin/issues/429)).
+- Harlequin's Query History (`F8`) can now be filtered: press `ctrl+f`, or just start typing, for a box that searches the text of every query in your history, and dropdowns that narrow the list to one program (Harlequin or hsql) or one outcome ([#429](https://github.com/tconbeer/harlequin/issues/429)).
+- `hsql --history` lists the queries Harlequin and hsql have run, newest first, and `hsql --history-search TERM` lists the ones whose SQL mentions TERM. Both take every format and layout flag a query does; `-P`, `-a` or a connection string narrows them to one database ([#429](https://github.com/tconbeer/harlequin/issues/429)).
+
+### Performance
+
+- On Windows, Harlequin no longer waits for its timezone database check (and a possible download) before starting up ([#1134](https://github.com/tconbeer/harlequin/issues/1134)).
+
+### Bug Fixes
+
+- On Windows, a timezone database that cannot be downloaded is now a warning; it no longer quits Harlequin ([#1134](https://github.com/tconbeer/harlequin/issues/1134)).
+- A value containing a newline no longer breaks `hsql`'s `table` and `vertical` output: it now spans as many lines as it has, with `+` marking each one that continues, as psql does.
+- The Data Exporter now writes the Feather File Version you chose, and its Compression and Chunk Size options now have an effect. Every export from the dialog wrote a legacy Version 1 file, which cannot hold compression.
+
+## [2.14.0] - 2026-09-14
+
 ### Features
 
 - `hsql --serve NAME [CONN_STR]` holds a database connection open as a named session, and `hsql --session NAME -c ...` (or `HSQL_SESSION=NAME`) sends queries to it without paying start-up or connection cost again. Temp tables, settings and open transactions persist between invocations; `--session-reset` reconnects. POSIX only.
-- Press `alt+e` in the Query Editor to edit the current buffer in the editor named by `$VISUAL` or `$EDITOR`; quitting the editor with a non-zero status (like `:cq`) discards the changes ([#1102](https://github.com/tconbeer/harlequin/issues/1102)).
+- `hsql --session NAME --session-status` reports what a session is doing as JSON — adapter, connection, uptime, requests, busy or idle — and answers even while a query is running.
+- In Harlequin, press `alt+e` in the Query Editor to edit the current buffer in the editor named by `$VISUAL` or `$EDITOR`; quitting the editor with a non-zero status (like `:cq`) discards the changes ([#1102](https://github.com/tconbeer/harlequin/issues/1102)).
 - Harlequin now saves your open buffers every minute, and offers them back the next time you start if it exited without a clean quit ([#687](https://github.com/tconbeer/harlequin/issues/687)).
-- When Harlequin hits a bug in itself, it now exits with a short message instead of a traceback, saves your buffers, and writes a crash report you can attach to an issue ([#687](https://github.com/tconbeer/harlequin/issues/687)).
-- `hsql` now exits `70` and writes a crash report when it hits a bug in itself, instead of printing a traceback and exiting `1`, which is the code for SQL the database rejected ([#687](https://github.com/tconbeer/harlequin/issues/687)).
+- When Harlequin raised an unhandled exception, it now saves your buffers and then exits with a short message instead of a traceback, writing a crash report you can attach to an issue ([#687](https://github.com/tconbeer/harlequin/issues/687)).
+- `hsql` now exits `70` and writes a crash report when it encounters an unhandled exception, instead of printing a traceback and exiting `1` ([#687](https://github.com/tconbeer/harlequin/issues/687)).
+- Harlequin and hsql now record every query in one shared history. Pass `--no-write-history` (or set `no_write_history = true` in a profile) to opt out ([#429](https://github.com/tconbeer/harlequin/issues/429)).
 
 ### Bug Fixes
 
 - `harlequin` now exits non-zero when it fails: 1 after a crash, and 2 for a config or connection error it used to report as success ([#687](https://github.com/tconbeer/harlequin/issues/687)).
 - Harlequin now refreshes the Data Catalog when an SSH tunnel reconnects, so expanding a node no longer raises a Catalog Error ([#1127](https://github.com/tconbeer/harlequin/issues/1127)).
+- Exporting to JSON no longer fails with a Parser Error when the path holds a single quote (a `Bob's exports` folder, say), or when the Date Format or Timestamp Format option does.
+- Quitting Harlequin before the Query Editor appears no longer crashes it ([#1133](https://github.com/tconbeer/harlequin/issues/1133)).
+- A keymap can now bind `alt+<letter>` to a Query Editor action; the letter used to be typed into the buffer instead of running the action ([#1131](https://github.com/tconbeer/harlequin/issues/1131)).
 
 ## [2.13.0] - 2026-09-02
 
@@ -1099,7 +1186,14 @@ All notable changes to this project will be documented in this file.
 
 - Use the DuckDB CLI.
 
-[unreleased]: https://github.com/tconbeer/harlequin/compare/2.13.0...HEAD
+[unreleased]: https://github.com/tconbeer/harlequin/compare/2.18.0...HEAD
+[2.18.0]: https://github.com/tconbeer/harlequin/compare/2.17.0...2.18.0
+[2.17.0]: https://github.com/tconbeer/harlequin/compare/2.16.2...2.17.0
+[2.16.2]: https://github.com/tconbeer/harlequin/compare/2.16.1...2.16.2
+[2.16.1]: https://github.com/tconbeer/harlequin/compare/2.16.0...2.16.1
+[2.16.0]: https://github.com/tconbeer/harlequin/compare/2.15.0...2.16.0
+[2.15.0]: https://github.com/tconbeer/harlequin/compare/2.14.0...2.15.0
+[2.14.0]: https://github.com/tconbeer/harlequin/compare/2.13.0...2.14.0
 [2.13.0]: https://github.com/tconbeer/harlequin/compare/2.12.2...2.13.0
 [2.12.2]: https://github.com/tconbeer/harlequin/compare/2.12.1...2.12.2
 [2.12.1]: https://github.com/tconbeer/harlequin/compare/2.12.0...2.12.1

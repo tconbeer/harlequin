@@ -26,7 +26,7 @@ class VimStatusBar(Static):
         color: $primary;
         padding: 0 1;
     }
-    
+
     VimStatusBar.hide {
         display: none;
     }

@@ -1,7 +1,7 @@
 [project]
 
 name = "harlequin"
-version = "2.13.0"
+version = "2.18.0"
 requires-python = ">=3.10"
 description = "The SQL IDE for Your Terminal."
 authors = [
@@ -24,60 +24,47 @@ classifiers = [
 dependencies = [
     # textual and component libraries
     "textual==8.2.8",
-    "textual-fastdatatable==0.19.1",
-    "textual-textarea==0.18.2",
+    "textual-fastdatatable==0.19.5",
+    "textual-textarea==0.18.5",
+    "textual-vim-textarea>=1.2.0",
 
     # click
-    "click==8.5.0",
-    # 1.9 is the first release compatible with click 8.2's Parameter.make_metavar()
-    "rich-click==1.9.8",
+    "click==8.5.1",
+    "rich-click==1.9.9",
 
-    # statement splitting. Both arrive anyway, transitively, via
-    # textual-textarea's `textual[syntax]` -- but `harlequin.statements` drives
-    # the grammar directly, without Textual, so the dependency is declared here
-    # rather than relied on incidentally.
+    # statement splitting. 
     "tree-sitter>=0.25,<0.27",
     "tree-sitter-sql>=0.3.11,<0.4",
 
-    # measuring text for the headless layouts. Installed for everyone today,
-    # but transitively via prompt_toolkit -- which is one of the packages the
-    # headless import graph exists to keep out, so inheriting it from there is
-    # exactly backwards. It is pure Python with no dependencies of its own.
-    "wcwidth>=0.2.13,<0.9",
+    # measuring text for the headless layouts
+    "wcwidth>=0.9.1,<0.10",
 
-    # other deps
+    # ensure we install from wheels
     "duckdb>=1.1.1; python_version < '3.14'",
+    "duckdb>=1.4.2; python_version >= '3.14'",
+
+    # buffer formatting
     "shandy-sqlfmt>=0.28.2",
-    "platformdirs>=3.10,<5.0",
-
-    # tomlkit writes config files: it is the parser that keeps a user's
-    # comments and key order across `harlequin --config`. Reading goes through
-    # stdlib `tomllib` instead, which is ~30x faster on the pyproject.toml that
-    # start-up finds in any Python project's working directory. `tomli` is that
-    # same parser, and is what 3.10 has instead.
-    "tomlkit>=0.15.1,<0.16.0",
-    "tomli>=2.0.1; python_version < '3.11'",
-
-    # msgspec declares what a config file may say, and validates it against that
-    # declaration -- strictly, so `limit = true` is refused rather than quietly
-    # made one row. It is a C extension with wheels for every version we
-    # support, and it costs ~30ms to import, so `harlequin.config` defers the
-    # import into the function that validates: an invocation that discovers no
-    # config file with anything in it never pays it.
-    "msgspec>=0.19,<1",
-    "questionary==2.1.1",
     # imported directly by components/error_modal.py; also a textual-textarea dep
     "pyperclip>=1.9,<2",
 
-    # ensure we install from wheels
-    "duckdb>=1.4.2; python_version >= '3.14'",
-    "textual-vim-textarea>=1.2.0",
+    # locations for config and cache files
+    "platformdirs>=3.10,<5.0",
+
+    # read and write config files
+    "tomli>=2.0.1; python_version < '3.11'",
+    "tomlkit>=0.15.1,<0.16.0",
+
+    # config typing and validation
+    "msgspec>=0.19,<1",
+    # harlequin --config wizard
+    "questionary==2.1.1",
 ]
 
 
 [project.optional-dependencies]
 
-s3 = ["boto3==1.43.85"]
+s3 = ["boto3==1.44.9"]
 postgres = ["harlequin-postgres"]
 mysql = ["harlequin-mysql"]
 odbc = ["harlequin-odbc"]
@@ -87,6 +74,7 @@ databricks = ["harlequin-databricks"]
 adbc = ["harlequin-adbc"]
 cassandra = ["harlequin-cassandra"]
 nebulagraph = ["harlequin-nebulagraph"]
+chdb = ["harlequin-chdb"]
 
 
 [dependency-groups]
@@ -99,7 +87,7 @@ dev = [
 ]
 static = [
     "ruff>=0.14.1",
-    "mypy==2.3.1,<3",
+    "mypy==2.4.1,<3",
     "boto3-stubs>=1.34.23,<2",
     "import-linter>=2.5",
     # jsonschema ships no py.typed, and the config-schema tests call it
@@ -108,13 +96,14 @@ static = [
     "types-pyyaml>=6",
 ]
 test = [
-    "pytest>=9.1.1,<9.2.0",
-    "pytest-asyncio==1.4.0",
+    "pytest>=9.2.0,<9.3.0",
+    "pytest-asyncio==1.5.0",
     "pytest-xdist>=3.6",
     "pytest-textual-snapshot @ git+https://github.com/tconbeer/pytest-textual-snapshot.git@a2c6763b45283f76757a123342900accefcf04e8",
-    "boto3==1.43.85",
-    # extension tests require consistent version of duckdb.
-    "duckdb==1.5.5",
+    "boto3==1.44.9",
+    # extension tests require consistent version of duckdb. duckdb 2 requires 3.11.
+    "duckdb==1.5.6; python_version < '3.11'",
+    "duckdb==2.0.0; python_version >= '3.11'",
     "flaky>=3.8.1",
     # runs the schema `hsql --config schema` generates against real config
     # files, so a schema that is not a schema fails here rather than in an
@@ -322,6 +311,7 @@ source_modules = [
     "harlequin.export",
     "harlequin.layout",
     "harlequin.query",
+    "harlequin.query_log",
     "harlequin.statements",
 ]
 forbidden_modules = [
@@ -335,9 +325,16 @@ forbidden_modules = [
     "harlequin.keys_app",
     "harlequin.messages",
 ]
-# deferred into pretty_print_warning(), which nothing here calls; the run-time
-# test in tests/unit_tests/test_import_hygiene.py is what proves it defers.
-ignore_imports = ["harlequin.exception -> harlequin.colors"]
+# the same deliberate deferrals the adapter-API contract lists, each with a
+# comment at its import site; `harlequin.query_log` reaches the second three
+# through `harlequin.redact`, which reads a profile's option declarations.
+# tests/unit_tests/test_import_hygiene.py is what proves they defer.
+ignore_imports = [
+    "harlequin.exception -> harlequin.colors",       # pretty_print_warning()
+    "harlequin.options -> harlequin.copy_widgets",   # to_widgets()
+    "harlequin.options -> harlequin.colors",         # to_questionary()
+    "harlequin.options -> questionary",              # to_questionary()
+]
 unmatched_ignore_imports_alerting = "error"
 
 

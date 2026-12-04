@@ -8,7 +8,12 @@ $border-title-color-focus: $primary;
 DataCatalog,
 EditorCollection,
 FooterContainer > Input,
+KeysPanel,
 ResultsViewer,
+HistoryScreen #history_filter,
+HistoryScreen #history_filter_controls > Select,
+HistoryScreen HistoryList,
+HistoryScreen QueryPreview,
 Lazy {
     border: round $border-color-nofocus;
     border-title-color: $border-title-color-nofocus;
@@ -22,9 +27,12 @@ LoadingIndicator {
 DataCatalog:focus-within,
 EditorCollection:focus-within,
 FooterContainer > Input:focus,
+KeysPanel:focus-within,
 ResultsViewer:focus-within,
-HistoryScreen TextArea:focus,
-HistoryScreen OptionList:focus {
+HistoryScreen #history_filter:focus,
+HistoryScreen #history_filter_controls > Select:focus,
+HistoryScreen HistoryList:focus,
+HistoryScreen QueryPreview:focus-within {
     border: round $border-color-focus;
     border-title-color: $border-title-color-focus;
 }
@@ -375,6 +383,29 @@ ResultsTable > .datatable--hover {
     background: $boost;
 }
 
+/* KEYS PANEL */
+KeysPanel {
+    padding: 0;
+}
+
+Horizontal > KeysPanel {
+    split: initial;
+}
+
+KeysPanel KeysList {
+    background: $background;
+    padding: 0 1;
+    & > BindingsTable > .bindings-table--key {
+        color: $secondary;
+    }
+    & > BindingsTable > .bindings-table--description {
+        color: $primary;
+    }
+    & > BindingsTable > .bindings-table--header {
+        color: $primary;
+    }
+}
+
 /* TEXT MODALS (CELL VIEW, ERROR) */
 TextModal {
     align: center middle;
@@ -411,6 +442,11 @@ ClickableStatic:hover {
 HelpScreen {
     align: center middle;
     padding: 0;
+}
+
+HelpScreen #keys_panel_tip {
+    margin: 0 0 1 0;
+    padding: 0 1;
 }
 
 /* Shared Components */
@@ -577,34 +613,54 @@ ExportScreen Button:hover,
 
 /* HISTORY SCREEN */
 
-HistoryScreen TextArea {
-    border: round $border-color-nofocus;
-    width: 50%;
-    height: 100%;
+/* opaque, unlike every other modal here: this screen fills the viewport, and
+it is a ModalScreen so that the app's keys stop at it rather than for the dim
+backdrop that comes with one */
+HistoryScreen {
+    background: $background;
 }
 
-HistoryScreen OptionList {
-    background: $background;
+HistoryScreen #history_filter_controls {
+    height: 3;
+}
+
+HistoryScreen #history_filter {
+    width: 1fr;
+}
+
+HistoryScreen #history_filter_controls > Select {
+    width: 24;
+}
+
+HistoryScreen #history_filter_controls > Select SelectCurrent {
+    border: none;
+    padding: 0 1;
+}
+
+HistoryScreen QueryPreview {
+    width: 1fr;
+}
+
+HistoryScreen HistoryList {
     background-tint: $background;
-    border: round $border-color-nofocus;
-    width: 50%;
-    height: 100%;
+    height: 1fr;
+    width: 1fr;
     padding: 0;
 }
 
-HistoryScreen OptionList > .option-list--option-highlighted {
+HistoryScreen HistoryList > .option-list--option-highlighted {
     background: $secondary;
     color: auto;
     text-style: none;
 }
 
 
-HistoryScreen OptionList > .option-list--option-hover {
+HistoryScreen HistoryList > .option-list--option-hover {
     color: $text;
     background: $boost;
 }
 
-HistoryScreen OptionList > .option-list--option-hover-highlighted {
+HistoryScreen HistoryList > .option-list--option-hover-highlighted {
     background: $secondary;
     color: auto;
     text-style: none;
@@ -655,6 +711,7 @@ ConfirmModal Horizontal#button_row {
 
 ConfirmModal Horizontal#button_row Button {
     background: $primary;
+    color: $background;
     height: 3;
     margin: 0 4;
     padding: 0 1;
@@ -673,4 +730,131 @@ ConfirmModal Horizontal#button_row Button#no{
     &:hover {
         background: $secondary;
     }
+}
+
+/* Files and S3 source prompts */
+
+CatalogSourceScreen {
+    align: center middle;
+    padding: 0;
+}
+
+#catalog_source_outer {
+    border: round $border-color-focus;
+    background: $background;
+    margin: 2 4;
+    padding: 1 2;
+    height: auto;
+    max-width: 88;
+}
+
+#catalog_source_prompt {
+    padding: 0 1;
+}
+
+CatalogSourceScreen Input {
+    margin: 1 0 0 0;
+    border: round $border-color-nofocus;
+    background: transparent;
+    &:focus {
+        border: round $border-color-focus;
+    }
+}
+
+#catalog_source_error {
+    color: $error;
+    text-style: italic;
+    height: 1;
+    margin: 0 0 0 3;
+}
+
+#catalog_source_button_row {
+    height: auto;
+    width: 100%;
+    align: center bottom;
+    margin: 1 0 0 0;
+}
+
+#catalog_source_button_row Button {
+    background: $primary;
+    color: $background;
+    height: 3;
+    margin: 0 4;
+    padding: 0 1;
+    min-width: 16;
+    border: none;
+    &:hover {
+        background: $secondary;
+    }
+    &:focus {
+        text-style: reverse;
+    }
+}
+
+#catalog_source_button_row Button#cancel {
+    background: $error;
+    &:hover {
+        background: $secondary;
+    }
+}
+
+/* Command Palette */
+
+CommandPalette #--container {
+    visibility: visible;
+    height: auto;
+    width: 100%;
+    max-width: 88;
+    margin: 2 4;
+    padding: 1 2;
+    border: round $border-color-focus;
+    background: $background;
+}
+
+CommandPalette #--input {
+    border: none;
+}
+
+CommandPalette SearchIcon {
+    margin: 0 0 0 1;
+}
+
+CommandPalette CommandInput,
+CommandPalette CommandInput:focus {
+    border: none;
+    height: 1;
+}
+
+CommandPalette #--results {
+    overlay: none;
+}
+
+CommandPalette CommandList {
+    display: none;
+    border: none;
+    border-top: solid $border-color-nofocus;
+    margin: 1 0 0 0;
+}
+
+CommandPalette CommandList.--visible {
+    display: block;
+}
+
+CommandPalette CommandList > .option-list--option {
+    padding: 0 1;
+}
+
+CommandPalette CommandList > .option-list--option-highlighted {
+    color: $text;
+    background: $secondary;
+    text-style: bold;
+}
+
+CommandPalette LoadingIndicator {
+    display: none;
+    border: none;
+}
+
+CommandPalette LoadingIndicator.--visible {
+    display: block;
 }

@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Sequence
 
 import pyarrow as pa
 from textual_fastdatatable.backend import create_backend
@@ -226,14 +226,16 @@ def _cast_to_text_with_str(data: pa.Table) -> pa.Table:
 
 def execute(
     connection: HarlequinConnection,
-    statements: Sequence[Statement],
+    statements: Iterable[Statement],
     limit: RowLimit | None = None,
     on_error: OnError = "stop",
 ) -> Iterator[ExecutedStatement]:
     """Run each statement, yielding one `ExecutedStatement` per statement.
 
-    Yields lazily, so a caller that stops consuming stops the script. Nothing
-    is fetched here; pass each yielded statement to `fetch()` for that.
+    Yields lazily, so a caller that stops consuming stops the script, and
+    `statements` is consumed one at a time -- a caller that wants to do
+    something with each statement as it is submitted can pass a generator.
+    Nothing is fetched here; pass each yielded statement to `fetch()` for that.
 
     A statement the database refuses is yielded with its `error` set rather
     than raising, so the caller keeps the statement it belongs to. Under the
@@ -343,6 +345,33 @@ def rows_to_result(
         backend=create_backend(table),
         # a listing is whole: there is no database that held more of it.
         truncated=False,
+        fetched_row_count=len(rows),
+        elapsed=0.0,
+    )
+
+
+def typed_rows_to_result(
+    columns: Sequence[tuple[str, str]],
+    rows: Sequence[Sequence[Any]],
+    *,
+    truncated: bool = False,
+) -> ResultSet:
+    """Rows a database returned to a query this module did not run.
+
+    `hsql --history` reads the query log with stdlib sqlite3, so what it holds
+    is a cursor's rows rather than a listing's: `create_backend()` infers their
+    types, the same call `fetch()` makes, so a row count reaches `--json` as a
+    number a caller can sum instead of a string it has to parse back. The price
+    is that `text_columns()` casts through duckdb, as it does for any query.
+
+    `columns` carries each column's short type label as well as its name,
+    because nothing here can infer one; the caller knows what it selected.
+    """
+    return ResultSet(
+        statement=Statement(sql="", index=0),
+        columns=list(columns),
+        backend=create_backend(rows, column_names=[name for name, _ in columns]),
+        truncated=truncated,
         fetched_row_count=len(rows),
         elapsed=0.0,
     )

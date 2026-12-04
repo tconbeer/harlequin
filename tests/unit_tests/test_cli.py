@@ -10,15 +10,17 @@ from click.testing import CliRunner, Result
 
 from harlequin import Harlequin
 from harlequin.cli import (
-    DEFAULT_KEYMAP_NAMES,
-    DEFAULT_THEME,
-    DEFAULT_VIEWER_MAX_ROWS,
     HEADLESS_DOCS_URL,
     build_cli,
     hsql_profile_keys,
     hsql_spellings,
 )
 from harlequin.config import Config, Provenance, _merge
+from harlequin.core_options import (
+    DEFAULT_KEYMAP_NAMES,
+    DEFAULT_THEME,
+    DEFAULT_VIEWER_MAX_ROWS,
+)
 from harlequin_duckdb import DUCKDB_OPTIONS, DuckDbAdapter
 from harlequin_sqlite import SQLITE_OPTIONS, HarlequinSqliteAdapter
 
@@ -118,6 +120,68 @@ def test_help(mock_adapter: MagicMock, mock_empty_config: None) -> None:
     assert "(TEXT)" in res.output
 
 
+def test_no_write_history_typed(
+    mock_harlequin: MagicMock, mock_adapter: MagicMock, mock_empty_config: None
+) -> None:
+    runner = CliRunner()
+    res = invoke(runner, "--no-write-history")
+    assert res.exit_code == 0
+    assert mock_harlequin.call_args.kwargs["record_history"] is False
+
+
+def test_no_write_history_from_a_profile(
+    mock_harlequin: MagicMock,
+    mock_adapter: MagicMock,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / ".harlequin.toml"
+    config.write_text("[profiles.quiet]\nadapter = 'duckdb'\nno_write_history = true\n")
+    runner = CliRunner()
+    res = invoke(runner, ["--config-path", str(config), "-P", "quiet"])
+    assert res.exit_code == 0
+    assert mock_harlequin.call_args.kwargs["record_history"] is False
+
+
+def test_no_write_history_that_is_not_a_boolean_is_refused(
+    mock_harlequin: MagicMock,
+    mock_adapter: MagicMock,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.odd]\nadapter = 'duckdb'\nno_write_history = 'sometimes'\n"
+    )
+    runner = CliRunner()
+    res = invoke(runner, ["--config-path", str(config), "-P", "odd"])
+    assert res.exit_code == 2
+    assert not mock_harlequin.called
+
+
+def test_no_download_tzdata_reaches_the_app(
+    mock_harlequin: MagicMock, mock_adapter: MagicMock, mock_empty_config: None
+) -> None:
+    """The app decides what to do with it; the command no longer downloads."""
+    runner = CliRunner()
+    res = invoke(runner, "--no-download-tzdata")
+    assert res.exit_code == 0
+    assert mock_harlequin.call_args.kwargs["no_download_tzdata"] is True
+
+
+def test_no_download_tzdata_from_a_profile(
+    mock_harlequin: MagicMock,
+    mock_adapter: MagicMock,
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.offline]\nadapter = 'duckdb'\nno_download_tzdata = true\n"
+    )
+    runner = CliRunner()
+    res = invoke(runner, ["--config-path", str(config), "-P", "offline"])
+    assert res.exit_code == 0
+    assert mock_harlequin.call_args.kwargs["no_download_tzdata"] is True
+
+
 @pytest.mark.parametrize("harlequin_args", ["", ":memory:"])
 def test_default(
     mock_harlequin: MagicMock,
@@ -135,6 +199,7 @@ def test_default(
         profile_name=None,
         adapter_name="duckdb",
         connection_hash=mock_adapter.return_value.connection_id,
+        record_history=True,
         viewer_max_rows=DEFAULT_VIEWER_MAX_ROWS,
         query_limit=None,
         keymap_names=DEFAULT_KEYMAP_NAMES,
@@ -144,6 +209,7 @@ def test_default(
         show_s3=None,
         export_path=None,
         ssh_tunnel=None,
+        no_download_tzdata=False,
         code_editor="default",
     )
 

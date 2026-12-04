@@ -47,9 +47,9 @@ jobs:
           python-version: ${{ matrix.py }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v10.0.1
+        uses: astral-sh/setup-uv@v10.4.0
         with:
-          version: "0.12.8"
+          version: "0.13.9"
           python-version: ${{ matrix.py }}
           enable-cache: true
 
@@ -63,7 +63,7 @@ jobs:
       - name: Install timezone database
         if: matrix.os == 'Windows-latest'
         run: |
-          uv run --no-sync python -c "from harlequin.windows_timezone import check_and_install_tzdata; check_and_install_tzdata()"
+          uv run --no-sync python -c "from harlequin.windows_timezone import download_tzdata, locate_tzdata; locate_tzdata() or download_tzdata()"
 
       - name: Run tests
         run: |

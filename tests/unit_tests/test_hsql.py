@@ -8,12 +8,16 @@ same query renders the same bytes wherever it is run.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Callable, Sequence, cast
+from types import SimpleNamespace
+from typing import Any, Callable, NoReturn, Sequence, cast
 from unittest.mock import MagicMock
 
 import click
@@ -415,7 +419,9 @@ def test_a_profile_can_set_the_cap(hsql: Hsql, tmp_path: Path) -> None:
     assert res.stdout == "1\n2\n3\n"
 
 
-def test_diagnostics_follow_the_data_they_describe(tmp_path: Path) -> None:
+def test_diagnostics_follow_the_data_they_describe(
+    tmp_path: Path, clean_env: dict[str, str]
+) -> None:
     """stdout is block-buffered when it is a pipe; stderr is not.
 
     Without a flush between them a note overtakes the result set it is about,
@@ -437,6 +443,7 @@ def test_diagnostics_follow_the_data_they_describe(tmp_path: Path) -> None:
         stderr=subprocess.STDOUT,
         text=True,
         cwd=tmp_path,  # out of the repo, whose own .harlequin.toml would apply
+        env=clean_env,
     )
     assert proc.returncode == ExitCode.OK, proc.stdout
     combined = proc.stdout
@@ -733,6 +740,7 @@ def config_file(tmp_path: Path) -> Path:
         "conn_str = [ ':memory:' ]\n"
         "no_init = true\n"
         "theme = 'fruity'\n"
+        "code_editor = 'vim'\n"
         "locale = 'de_DE.UTF-8'\n"
         "viewer_max_rows = 7\n"
         "limit = 3\n"
@@ -818,6 +826,91 @@ def test_a_connection_failure_exits_three(hsql: Hsql, tmp_path: Path) -> None:
     )
     assert res.exit_code == ExitCode.CONNECTION
     assert res.stdout == ""
+
+
+# --- closing the connection a run opened -------------------------------------
+
+
+@pytest.fixture
+def duckdb_events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """What happened to DuckDB connections at the end of a run, in order.
+
+    DuckDB's connection inherits the ABC's no-op `close()`, so recording one is
+    all a patch has to do.
+    """
+    from harlequin_duckdb.adapter import DuckDbConnection
+
+    events: list[str] = []
+
+    def record_close(self: DuckDbConnection) -> None:
+        events.append("close")
+
+    monkeypatch.setattr(DuckDbConnection, "close", record_close)
+    return events
+
+
+@pytest.mark.parametrize(
+    "mode,expected_code",
+    [
+        (["-c", "select 1"], ExitCode.OK),
+        (["-c", "select * from no_such_table"], ExitCode.QUERY),
+        (["--catalog"], ExitCode.OK),
+        (["--catalog-search", "anything"], ExitCode.OK),
+    ],
+    ids=["query", "query-error", "catalog", "catalog-search"],
+)
+def test_a_run_closes_the_connection_it_opened(
+    hsql: Hsql,
+    duck: list[str],
+    duckdb_events: list[str],
+    mode: list[str],
+    expected_code: ExitCode,
+) -> None:
+    """Closed by the run rather than by interpreter shutdown, where a driver's
+    pool cannot join its threads and prints a traceback over a run that
+    succeeded."""
+    assert hsql(*duck, *mode).exit_code == expected_code
+    assert duckdb_events == ["close"]
+
+
+def test_a_close_that_raises_does_not_change_how_the_run_ends(
+    hsql: Hsql, duck: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from harlequin_duckdb.adapter import DuckDbConnection
+
+    def refuse_to_close(self: DuckDbConnection) -> None:
+        raise RuntimeError("the pool would not close")
+
+    monkeypatch.setattr(DuckDbConnection, "close", refuse_to_close)
+    res = hsql(*duck, "-tAc", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert res.stdout == "1\n"
+    assert res.stderr == ""
+
+
+def test_the_connection_closes_before_the_tunnel_it_ran_over(
+    hsql: Hsql,
+    duck: list[str],
+    duckdb_events: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTunnel:
+        def notice(self) -> str:
+            return "localhost:15432 -> bastion"
+
+        def warnings(self) -> tuple[str, ...]:
+            return ()
+
+        def cache_material(self) -> tuple[str, ...]:
+            return ("bastion",)
+
+        def stop(self) -> None:
+            duckdb_events.append("stop")
+
+    monkeypatch.setattr("harlequin.ssh.open_tunnel", lambda config: _FakeTunnel())
+    res = hsql(*duck, "--ssh-host", "bastion", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert duckdb_events == ["close", "stop"]
 
 
 # --- pointing back at the IDE ------------------------------------------------
@@ -3995,8 +4088,8 @@ class _StuckCursor:
     hsql attributes the timeout itself.
     """
 
-    def __init__(self, released: threading.Event) -> None:
-        self.released = released
+    def __init__(self, block: Callable[[], None]) -> None:
+        self.block = block
 
     def columns(self) -> list[tuple[str, str]]:
         return [("n", "##")]
@@ -4005,7 +4098,7 @@ class _StuckCursor:
         return self
 
     def fetchall(self) -> None:
-        self.released.wait(timeout=30)
+        self.block()
         return None
 
 
@@ -4016,12 +4109,26 @@ class _StuckConnection:
         self.stoppable = stoppable
         self.released = threading.Event()
         self.cancelled = False
+        self.left_driver = threading.Event()
+        self.close_called = threading.Event()
+        self.closes_after_leaving: list[bool] = []
+        """One entry per `close()`: whether the blocked call had returned."""
+
+    def block(self) -> None:
+        """Wait until cancelled, then linger briefly on the way out.
+
+        The linger is where a close that does not wait for the run to stop
+        would land, so one that comes too early is recorded rather than raced.
+        """
+        self.released.wait(timeout=30)
+        self.close_called.wait(timeout=0.05)
+        self.left_driver.set()
 
     def execute(self, query: str) -> _StuckCursor:
-        return _StuckCursor(self.released)
+        return _StuckCursor(self.block)
 
     def get_catalog(self) -> Any:
-        self.released.wait(timeout=30)
+        self.block()
         from harlequin.catalog import Catalog
 
         return Catalog(items=[])
@@ -4030,6 +4137,10 @@ class _StuckConnection:
         self.cancelled = True
         if self.stoppable:
             self.released.set()
+
+    def close(self) -> None:
+        self.closes_after_leaving.append(self.left_driver.is_set())
+        self.close_called.set()
 
 
 @pytest.fixture
@@ -4079,6 +4190,73 @@ def test_timeout_cancels_the_run_and_attributes_it(
     assert res.stdout == ""
     assert "timed out after 0.1s" in res.stderr
     assert stuck_adapter[0].cancelled
+
+
+@pytest.mark.parametrize(
+    "mode", [["-c", "select 1"], ["--catalog"]], ids=["query", "catalog"]
+)
+def test_a_timed_out_run_closes_its_connection_once_the_work_stopped(
+    hsql: Hsql, stuck_adapter: list[_StuckConnection], mode: list[str]
+) -> None:
+    """Never while the worker is still inside the driver: a run whose cancel
+    does not land ends in `os._exit()`, before anything is closed."""
+    res = hsql("-a", "stuck", "--timeout", "0.1", *mode)
+    assert res.exit_code == ExitCode.TIMEOUT
+    assert stuck_adapter[0].closes_after_leaving == [True]
+
+
+class _Halted(Exception):
+    """Stands in for `os._exit()`, carrying the code it was given."""
+
+    def __init__(self, code: ExitCode) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+DEADLINE_SECONDS = 0.01
+GRACE_SECONDS = 0.02
+"""Distinct, so a fake event can tell the deadline's wait from the grace's."""
+
+
+@pytest.mark.parametrize(
+    "interrupted_waits",
+    [{DEADLINE_SECONDS, GRACE_SECONDS}, {GRACE_SECONDS}],
+    ids=["second-interrupt", "interrupt-after-expiry"],
+)
+def test_an_interrupt_during_the_grace_period_halts(
+    monkeypatch: pytest.MonkeyPatch, interrupted_waits: set[float]
+) -> None:
+    """The worker is still inside the driver then, and unwinding around it
+    would close the connection under it."""
+    from harlequin.hsql import timeout
+
+    class InterruptingEvent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout in interrupted_waits:
+                raise KeyboardInterrupt
+            return super().wait(timeout)
+
+    def fake_halt(code: ExitCode) -> NoReturn:
+        raise _Halted(code)
+
+    monkeypatch.setattr(
+        timeout,
+        "threading",
+        SimpleNamespace(Thread=threading.Thread, Event=InterruptingEvent),
+    )
+    monkeypatch.setattr(timeout, "halt", fake_halt)
+    never_released = threading.Event()
+    deadline = timeout.Deadline(DEADLINE_SECONDS, grace=GRACE_SECONDS)
+    try:
+        deadline.run(lambda: never_released.wait(30), connection=MagicMock())
+    except _Halted as halted:
+        assert halted.code == ExitCode.INTERRUPT
+    except KeyboardInterrupt:
+        pytest.fail("the interrupt escaped while the worker was inside the driver")
+    else:
+        pytest.fail("the run returned while the worker was inside the driver")
+    finally:
+        never_released.set()
 
 
 def test_timeout_stops_the_statements_after_the_one_it_cancelled(
@@ -4286,7 +4464,9 @@ main()
 """An adapter that declares it can cancel and then does not stop."""
 
 
-def test_a_run_that_outlasts_the_grace_period_still_exits_4(tmp_path: Path) -> None:
+def test_a_run_that_outlasts_the_grace_period_still_exits_4(
+    tmp_path: Path, clean_env: dict[str, str]
+) -> None:
     """`sys.exit()` around a thread still inside a driver aborts the interpreter
     and exits 134, which is not a code hsql documents -- so the grace period
     ends in `os._exit()` instead. Only a real subprocess can show the code.
@@ -4298,6 +4478,7 @@ def test_a_run_that_outlasts_the_grace_period_still_exits_4(tmp_path: Path) -> N
         text=True,
         timeout=60,
         cwd=tmp_path,  # out of the repo, whose own .harlequin.toml would apply
+        env=clean_env,
     )
     assert proc.returncode == ExitCode.TIMEOUT, proc.stderr
     assert proc.stdout == ""
@@ -4336,7 +4517,9 @@ def test_a_timed_out_script_does_not_report_a_missing_result_set(
     assert "result sets" not in res.stderr
 
 
-def test_a_real_duckdb_query_times_out_and_says_so(tmp_path: Path) -> None:
+def test_a_real_duckdb_query_times_out_and_says_so(
+    tmp_path: Path, clean_env: dict[str, str]
+) -> None:
     """The fakes above pin the attribution; this pins the interrupt itself.
 
     A subprocess because it is the only place the exit code is real: an
@@ -4358,6 +4541,7 @@ def test_a_real_duckdb_query_times_out_and_says_so(tmp_path: Path) -> None:
         text=True,
         timeout=120,
         cwd=tmp_path,  # out of the repo, whose own .harlequin.toml would apply
+        env=clean_env,
     )
     assert proc.returncode == ExitCode.TIMEOUT, proc.stderr
     # the empty result set a cancelled DuckDB cursor returns, not printed
@@ -4428,6 +4612,24 @@ def test_a_crash_report_masks_a_dsn_typed_on_the_command_line(
     assert "warehouse:5432/analytics" in text
 
 
+def test_a_crash_report_masks_a_credential_typed_into_the_query(
+    monkeypatch: pytest.MonkeyPatch,
+    hsql_crashes: None,
+    crash_reports_go_to_tmp: Path,
+) -> None:
+    """The argv holds the statement `-c` was given, and a statement can carry a
+    credential that no option describes and no caller registered."""
+    run_main(
+        monkeypatch, "-c", "create secret (type s3, secret 'sEcReT-value'); select 1"
+    )
+
+    (report,) = list(crash_reports_go_to_tmp.glob("crash-*.log"))
+    text = report.read_text()
+    assert "sEcReT-value" not in text
+    # and the rest of the statement survives
+    assert "create secret (type s3" in text
+
+
 def test_a_crash_report_that_cannot_be_written_still_exits_70(
     monkeypatch: pytest.MonkeyPatch,
     hsql_crashes: None,
@@ -4470,3 +4672,664 @@ def test_a_bug_in_the_session_client_is_a_crash_too(
     (report,) = list(crash_reports_go_to_tmp.glob("crash-*.log"))
     assert "a bug in the client" in report.read_text()
     assert "hsql hit a bug in itself" in capsys.readouterr().err
+
+
+# --- the query log -----------------------------------------------------------
+
+
+def logged(store: Path) -> list[dict[str, Any]]:
+    """Every row hsql wrote, oldest first."""
+    db = sqlite3.connect(store)
+    db.row_factory = sqlite3.Row
+    try:
+        return [dict(row) for row in db.execute("select * from queries order by id")]
+    finally:
+        db.close()
+
+
+def test_a_run_records_every_statement(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    res = hsql(*duck, "-c", "create table t (a int); select 1 as a; select nope")
+    assert res.exit_code == ExitCode.QUERY
+    recorded = logged(query_log_path)
+    assert [row["sql"] for row in recorded] == [
+        "create table t (a int);",
+        "select 1 as a;",
+        "select nope",
+    ]
+    assert [row["status"] for row in recorded] == ["ok", "ok", "error"]
+    assert [row["program"] for row in recorded] == ["hsql"] * 3
+    assert recorded[1]["rows"] == 1
+    assert recorded[2]["error"]
+    # one connection, one id, whatever the statement did
+    assert len({row["connection"] for row in recorded}) == 1
+
+
+def test_a_truncated_result_is_recorded_as_truncated(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    res = hsql(*duck, "--limit", "3", "-c", TEN_ROWS)
+    assert res.exit_code == ExitCode.OK
+    (row,) = logged(query_log_path)
+    assert (row["rows"], row["truncated"]) == (3, 1)
+
+
+def test_a_statement_whose_rows_were_never_fetched_is_still_recorded(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    """`--result last` declines to pay for the rest; they still ran."""
+    res = hsql(*duck, "--result", "last", "-c", "select 1; select 2")
+    assert res.exit_code == ExitCode.OK
+    first, second = logged(query_log_path)
+    assert (first["status"], first["rows"]) == ("ok", None)
+    assert (second["status"], second["rows"]) == ("ok", 1)
+
+
+def test_a_run_can_be_told_not_to_record_itself(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    res = hsql(*duck, "--no-write-history", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert not query_log_path.exists()
+
+
+def test_a_profile_can_turn_the_log_off(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path
+) -> None:
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.quiet]\n"
+        "adapter = 'duckdb'\n"
+        "conn_str = [ ':memory:' ]\n"
+        "no_init = true\n"
+        "no_write_history = true\n"
+    )
+    res = hsql("--config-path", str(config), "-P", "quiet", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert not query_log_path.exists()
+
+
+def test_a_profile_that_says_nothing_records_the_run(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path
+) -> None:
+    """The flag only turns recording off: leaving it out is the default."""
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.loud]\n"
+        "adapter = 'duckdb'\n"
+        "conn_str = [ ':memory:' ]\n"
+        "no_init = true\n"
+    )
+    res = hsql("--config-path", str(config), "-P", "loud", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert len(logged(query_log_path)) == 1
+
+
+def test_no_write_history_that_is_not_a_boolean_is_a_usage_error(
+    hsql: Hsql, tmp_path: Path
+) -> None:
+    """`no_write_history = "false"` read as true is a wrong a user cannot see."""
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.odd]\n"
+        "adapter = 'duckdb'\n"
+        "conn_str = [ ':memory:' ]\n"
+        "no_write_history = 'sometimes'\n"
+    )
+    res = hsql("--config-path", str(config), "-P", "odd", "-c", "select 1")
+    assert res.exit_code == ExitCode.USAGE
+    assert "no_write_history=" in res.stderr
+
+
+def test_a_log_that_cannot_be_written_does_not_fail_the_query(
+    hsql: Hsql, duck: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Said once on stderr, because stdout belongs to the query's output."""
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("")
+    monkeypatch.setattr(
+        "harlequin.query_log.default_path", lambda: blocked / "history.db"
+    )
+    res = hsql(*duck, "-tA", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    assert res.stdout == "1\n"
+    assert "query log" in res.stderr
+
+
+def test_a_secret_never_reaches_the_query_log(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path
+) -> None:
+    """A profile's declared secret is masked in the SQL that mentions it."""
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.duck]\n"
+        "adapter = 'duckdb'\n"
+        "conn_str = [ ':memory:' ]\n"
+        "no_init = true\n"
+        "md_token = 'hunter2-and-then-some'\n"
+    )
+    res = hsql(
+        "--config-path",
+        str(config),
+        "-P",
+        "duck",
+        "-c",
+        "select 'hunter2-and-then-some' as a",
+    )
+    assert res.exit_code == ExitCode.OK
+    (row,) = logged(query_log_path)
+    assert "hunter2-and-then-some" not in row["sql"]
+
+
+def _timed_out_run(
+    args: Sequence[str], *, clean_env: dict[str, str], tmp_path: Path
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+    """Run hsql in a child and read back what it recorded.
+
+    A child because a run that will not stop within the grace period ends in
+    `os._exit()`, which in process would take the xdist worker with it.
+    """
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from harlequin.hsql import main; sys.argv = sys.argv[1:]; "
+            "main()",
+            "hsql",
+            *args,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=120,
+        cwd=tmp_path,
+        env=clean_env,
+    )
+    # wherever platformdirs put it on this platform; `clean_env` keeps it here
+    (store,) = tmp_path.rglob("history.db")
+    return proc, logged(store)
+
+
+def test_a_statement_cancelled_while_it_runs_is_still_recorded(
+    tmp_path: Path, clean_env: dict[str, str]
+) -> None:
+    """SQLite steps the query inside `execute()`, so the timeout lands there.
+
+    A lazy adapter is cancelled in the fetch instead; the row has to exist
+    either way, or the history depends on which driver ran the query.
+
+    What became of it is `test_every_statement_a_cancel_stopped_says_so`'s to
+    assert. Not this test's, because a cancel that reaches the connection
+    before the statement is stepping does not stop it: the run is then halted
+    around the thread rather than unwinding, and leaves the row a `kill -9`
+    would -- recorded, with no outcome.
+    """
+    proc, recorded = _timed_out_run(
+        [
+            *["-a", "sqlite", ":memory:"],
+            *["--timeout", "0.3"],
+            "-c",
+            "with recursive t(n) as (select 1 union all select n + 1 from t) "
+            "select count(*) from t",
+        ],
+        clean_env=clean_env,
+        tmp_path=tmp_path,
+    )
+    assert proc.returncode == ExitCode.TIMEOUT, proc.stderr
+    (row,) = recorded
+    assert row["sql"].startswith("with recursive t(n)")
+    # it never produced one, however the run ended
+    assert row["rows"] is None
+    assert row["elapsed_ms"] is None
+
+
+def test_every_statement_a_cancel_stopped_says_so(
+    tmp_path: Path, clean_env: dict[str, str]
+) -> None:
+    """Not just the one in flight: nothing after it was fetched either.
+
+    The slow statement is in the middle, so a fix that marks only the statement
+    the clock caught leaves the last one `ok` with no rows -- which is what
+    `--result last` looks like.
+
+    Generous rather than the tightest deadline that would do, because what it
+    has to outlast is a loaded runner opening duckdb and running `select 1`:
+    a clock that expires before the slow statement is running cancels a
+    connection that is not running one, and nothing then stops it. The run
+    ends in `os._exit()` at the grace period instead, having recorded only
+    what it reached -- which is `assert 1 == 3`, not a fix to make here.
+    """
+    proc, recorded = _timed_out_run(
+        [
+            *["-a", "duckdb", "--no-init", ":memory:"],
+            *["--timeout", "5"],
+            "-c",
+            "select 1; select sum(i) from range(50000000000) t(i); select 2",
+        ],
+        clean_env=clean_env,
+        tmp_path=tmp_path,
+    )
+    assert proc.returncode == ExitCode.TIMEOUT, proc.stderr
+    assert len(recorded) == 3
+    assert [row["status"] for row in recorded] == ["ok", "canceled", "canceled"]
+    # the one that did finish keeps what it returned
+    assert recorded[0]["rows"] == 1
+
+
+def test_the_two_commands_key_one_connection_the_same_way(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One store with two writers is only one history if the ids agree.
+
+    Against an adapter that declares no `connection_id`, which is the ABC's
+    default and so the case that actually hashes: a profile that sets hsql's
+    own keys, and a `-c` typed on the command line, must not move the id the
+    IDE derives from the same profile.
+    """
+    from harlequin_duckdb import DuckDbAdapter
+
+    # the property, replaced by the None every adapter that does not override
+    # it returns -- which is what sends both commands through the hash
+    monkeypatch.setattr(DuckDbAdapter, "connection_id", None)
+
+    config = tmp_path / ".harlequin.toml"
+    config.write_text(
+        "[profiles.shared]\n"
+        "adapter = 'duckdb'\n"
+        "conn_str = [ ':memory:' ]\n"
+        "no_init = true\n"
+        "limit = 5\n"
+        "format = 'csv'\n"
+        "theme = 'fruity'\n"
+        "no_download_tzdata = true\n"
+        "no_write_history = false\n"
+    )
+    res = hsql("--config-path", str(config), "-P", "shared", "-c", "select 1")
+    assert res.exit_code == ExitCode.OK
+    (row,) = logged(query_log_path)
+    assert row["connection"], "an unset id would make this test vacuous"
+
+    app = MagicMock()
+    # the command exits with it, and a MagicMock is not an exit code
+    app.return_value.return_code = 0
+    monkeypatch.setattr("harlequin.cli.Harlequin", app)
+    from harlequin.cli import build_cli as ide_cli
+
+    argv = ["--config-path", str(config), "-P", "shared"]
+    ide = CliRunner().invoke(ide_cli(argv), argv, catch_exceptions=False)
+    assert ide.exit_code == 0
+    assert app.call_args.kwargs["connection_hash"] == row["connection"]
+
+
+def test_the_sql_to_run_is_not_part_of_the_connections_id(
+    hsql: Hsql, query_log_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two queries against one database are one connection, not two."""
+    from harlequin_duckdb import DuckDbAdapter
+
+    monkeypatch.setattr(DuckDbAdapter, "connection_id", None)
+
+    for sql in ("select 1", "select 2"):
+        assert hsql("-a", "duckdb", "--no-init", ":memory:", "-c", sql).exit_code == (
+            ExitCode.OK
+        )
+    first, second = logged(query_log_path)
+    assert first["connection"] == second["connection"]
+
+
+# --- `--history`, the two modes that read the query log ----------------------
+
+
+@pytest.fixture
+def two_databases(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path
+) -> tuple[list[str], list[str]]:
+    """Two DuckDB files, with three queries between them, interleaved."""
+    first = ["-a", "duckdb", "--no-init", str(tmp_path / "first.db")]
+    second = ["-a", "duckdb", "--no-init", str(tmp_path / "second.db")]
+    for argv, sql in (
+        (first, "select 1 as one"),
+        (second, "select 2 as two"),
+        (first, "select 3 as three"),
+    ):
+        res = hsql(*argv, "--format", "none", "-c", sql)
+        assert res.exit_code == ExitCode.OK, res.stderr
+    return first, second
+
+
+def sql_column(stdout: str) -> list[str]:
+    """The `sql` cell of every row of a `-tA` listing, which is the last one."""
+    return [row.split("|")[-1] for row in stdout.splitlines()]
+
+
+def test_history_reports_every_connection_newest_first(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    """With no database named, the answer is every database this machine used:
+    the alternative is a listing of whichever one the command defaults to."""
+    res = hsql("--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == [
+        "select 3 as three",
+        "select 2 as two",
+        "select 1 as one",
+    ]
+
+
+def test_history_narrows_to_the_database_the_invocation_names(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    first, second = two_databases
+    res = hsql(*first, "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 3 as three", "select 1 as one"]
+
+    res = hsql(*second, "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 2 as two"]
+
+
+def test_history_narrows_to_the_profile_the_invocation_names(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], tmp_path: Path
+) -> None:
+    """A profile names a database as surely as a CONN_STR does."""
+    first, _ = two_databases
+    config_file = tmp_path / "profile.toml"
+    config_file.write_text(
+        '[profiles.first]\nadapter = "duckdb"\n'
+        f"conn_str = [{json.dumps(first[-1])}]\nno_init = true\n"
+    )
+    res = hsql("--config-path", str(config_file), "-P", "first", "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 3 as three", "select 1 as one"]
+
+
+def test_history_opens_no_database_but_the_store(
+    hsql: Hsql, tmp_path: Path, query_log_path: Path
+) -> None:
+    """The adapter is built to name a connection, never to make one: a path
+    that would exit 3 for a query is a listing of no rows here."""
+    missing = str(tmp_path / "nowhere" / "absent.db")
+    assert hsql("-a", "duckdb", "--no-init", missing, "-c", "select 1").exit_code == (
+        ExitCode.CONNECTION
+    )
+    res = hsql("-a", "duckdb", "--no-init", missing, "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout == ""
+
+
+def test_history_limit_takes_from_the_newest_end(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    res = hsql("--history", "--limit", "1", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 3 as three"]
+
+
+def test_history_limit_says_there_was_more(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    """The store has a row count, so a limit on it is a hard limit like any
+    other -- and one row more than it keeps is what proves there was a fourth."""
+    res = hsql("--history", "--limit", "2")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout.strip().endswith("(2 of >2 rows)")
+
+
+def test_history_limit_of_minus_one_is_every_row(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    res = hsql("--history", "--limit", "-1", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert len(sql_column(res.stdout)) == 3
+
+
+def test_history_reports_what_the_ide_ran_too(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], query_log_path: Path
+) -> None:
+    """One store, two writers: an agent joining a task mid-stream reads the
+    queries the human has been running, and the human reads the agent's."""
+    from harlequin.query_log import QueryLog
+
+    log = QueryLog(program="harlequin", path=query_log_path)
+    log.write("select 4 as four")
+    log.close()
+
+    res = hsql("--history", "--limit", "1", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    (row,) = cells(res.stdout)
+    assert (row[1], row[-1]) == ("harlequin", "select 4 as four")
+
+
+def test_history_records_nothing_of_its_own(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], query_log_path: Path
+) -> None:
+    """Reading a history that listed the reads of it would be a history of
+    itself within a week."""
+    before = len(logged(query_log_path))
+    assert hsql("--history", "--format", "none").exit_code == ExitCode.OK
+    assert len(logged(query_log_path)) == before
+
+
+def test_history_on_a_machine_that_has_run_nothing_is_an_empty_table(
+    hsql: Hsql, query_log_path: Path
+) -> None:
+    """And it does not create the store: a reader that wrote could fail."""
+    res = hsql("--history")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout.splitlines()[0].split("|")[0].strip() == "run_at"
+    assert res.stdout.strip().endswith("(0 rows)")
+    assert not query_log_path.exists()
+
+
+def test_history_keeps_the_types_the_store_gave_it(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    """A count an agent can sum, rather than a string it has to parse back."""
+    res = hsql("--history", "--limit", "1", "--json")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    (record,) = json.loads(res.stdout)
+    assert record["rows"] == 1
+    assert isinstance(record["rows"], int)
+    assert isinstance(record["elapsed_ms"], float)
+
+
+def test_history_reports_the_query_exactly_as_it_ran(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    """The store holds what ran, and the listing hands it back: a comment still
+    only comments out its own line, and a literal keeps its own spacing."""
+    sql = "select\n  1 as a, -- the first column\n  'hello  world' as b"
+    written = hsql(*duck, "--format", "none", "-c", sql)
+    assert written.exit_code == ExitCode.OK, written.stderr
+
+    listed = hsql("--history", "--json")
+    assert listed.exit_code == ExitCode.OK, listed.stderr
+    (record,) = json.loads(listed.stdout)
+    assert record["sql"] == sql
+
+    # and it runs, which is what reporting it exactly is for
+    ran = hsql(*duck, "-tA", "-c", record["sql"])
+    assert ran.exit_code == ExitCode.OK, ran.stderr
+    assert ran.stdout == "1|hello  world\n"
+
+
+def test_history_carries_the_same_sql_in_every_format(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    """The layouts wrap it and csv quotes it; neither changes the value."""
+    sql = "select\n  1 as a"
+    written = hsql(*duck, "--format", "none", "-c", sql)
+    assert written.exit_code == ExitCode.OK, written.stderr
+
+    from_csv = hsql("--history", "--csv", "--no-header")
+    assert from_csv.exit_code == ExitCode.OK, from_csv.stderr
+    # the whole stream, not its lines: a quoted field holds the newlines
+    assert list(csv.reader(io.StringIO(from_csv.stdout)))[0][-1] == sql
+
+    from_json = hsql("--history", "--json")
+    assert json.loads(from_json.stdout)[0]["sql"] == sql
+
+
+def test_history_wraps_a_multi_line_query_in_the_table(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    """One line per physical line, `+` where it continues -- so the columns
+    beside it stay lined up instead of the row running into the next."""
+    written = hsql(*duck, "--format", "none", "-c", "select\n  1 as a")
+    assert written.exit_code == ExitCode.OK, written.stderr
+    res = hsql("--history", "--no-header", "--no-footer")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    lines = res.stdout.splitlines()
+    assert len(lines) == 2
+    assert lines[0].endswith("| select  +")
+    assert lines[1].endswith("|   1 as a")
+
+
+def test_a_discovered_profile_does_not_narrow_the_history(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], tmp_path: Path
+) -> None:
+    """A config file in the working directory is not a database the caller
+    named, and narrowing to it is the answer this mode exists to not give."""
+    first, _ = two_databases
+    config_file = tmp_path / ".harlequin.toml"
+    config_file.write_text(
+        'default_profile = "first"\n\n[profiles.first]\nadapter = "duckdb"\n'
+        f"conn_str = [{json.dumps(first[-1])}]\nno_init = true\n"
+    )
+    res = hsql("--config-path", str(config_file), "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert len(sql_column(res.stdout)) == 3
+
+
+def test_a_tunneled_profile_is_not_narrowed_and_says_so(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], tmp_path: Path
+) -> None:
+    """Keying a tunneled connection means opening the tunnel, and this mode
+    connects to nothing -- so it reports every connection rather than exiting 3
+    or narrowing to an id no row carries."""
+    first, _ = two_databases
+    config_file = tmp_path / "tunnel.toml"
+    config_file.write_text(
+        '[profiles.tunneled]\nadapter = "duckdb"\n'
+        f"conn_str = [{json.dumps(first[-1])}]\nno_init = true\n"
+        'ssh_host = "bastion.example.invalid"\n'
+        'ssh_forward = [ "15439:db:5439" ]\n'
+    )
+    res = hsql("--config-path", str(config_file), "-P", "tunneled", "--history", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert len(sql_column(res.stdout)) == 3
+    assert "bastion.example.invalid" in res.stderr
+
+
+def test_history_search_matches_the_middle_of_a_query(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    res = hsql("--history-search", "2 as", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 2 as two"]
+
+
+def test_history_search_ignores_case(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    """SQLite's `like` is case-insensitive over ASCII, which is the behavior a
+    caller hunting for a table name wants and would not think to ask for."""
+    res = hsql("--history-search", "SELECT 2", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 2 as two"]
+
+
+def test_history_search_takes_an_underscore_literally(
+    hsql: Hsql, duck: list[str], query_log_path: Path
+) -> None:
+    """`_` matches any character in a `like`, and is in half the table names
+    there are."""
+    for sql in ("select 1 as line_items", "select 1 as lineXitems"):
+        assert hsql(*duck, "--format", "none", "-c", sql).exit_code == ExitCode.OK
+    res = hsql("--history-search", "line_items", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 1 as line_items"]
+
+
+def test_history_search_narrows_to_the_database_the_invocation_names(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    first, _ = two_databases
+    res = hsql(*first, "--history-search", "select", "-tA")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert sql_column(res.stdout) == ["select 3 as three", "select 1 as one"]
+
+
+def test_history_search_needs_a_term(hsql: Hsql) -> None:
+    """An unset shell variable, far more often than an ask for everything."""
+    res = hsql("--history-search", "")
+    assert res.exit_code == ExitCode.USAGE
+    assert res.stdout == ""
+    assert "needs a term" in res.stderr
+
+
+def test_history_takes_every_format_a_result_set_does(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]], tmp_path: Path
+) -> None:
+    res = hsql("--history", "--limit", "1", "--markdown")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout.startswith("|")
+
+    destination = tmp_path / "history.csv"
+    res = hsql("--history", "-o", str(destination), "--csv")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout == ""
+    assert destination.read_text().startswith("run_at,")
+
+
+def test_display_rows_caps_a_history_listing(
+    hsql: Hsql, two_databases: tuple[list[str], list[str]]
+) -> None:
+    """The soft cap, over rows already read, so the footer still counts them all."""
+    res = hsql("--history", "--display-rows", "1")
+    assert res.exit_code == ExitCode.OK, res.stderr
+    assert res.stdout.strip().endswith("(1 of 3 rows)")
+
+
+def test_history_does_not_run_sql(hsql: Hsql, duck: list[str]) -> None:
+    res = hsql(*duck, "--history", "-c", "select 1")
+    assert res.exit_code == ExitCode.USAGE
+    assert res.stdout == ""
+    assert "does not run SQL" in res.stderr
+
+
+@pytest.mark.parametrize(
+    "modes",
+    [
+        ["--history", "--catalog"],
+        ["--history", "--history-search", "x"],
+        ["--history-search", "x", "--info"],
+    ],
+)
+def test_two_modes_in_one_invocation_is_a_usage_error(
+    hsql: Hsql, modes: list[str]
+) -> None:
+    res = hsql(*modes)
+    assert res.exit_code == ExitCode.USAGE
+    assert res.stdout == ""
+    assert "two modes" in res.stderr
+
+
+def test_a_store_that_cannot_be_read_is_reported_rather_than_raised(
+    hsql: Hsql, query_log_path: Path
+) -> None:
+    query_log_path.write_text("this is not a database")
+    res = hsql("--history")
+    assert res.exit_code == ExitCode.USAGE
+    assert res.stdout == ""
+    assert "query history" in res.stderr
+
+
+def test_history_is_in_the_help(hsql: Hsql) -> None:
+    res = hsql("--help")
+    assert res.exit_code == ExitCode.OK
+    assert "--history" in res.output
+    assert "--history-search" in res.output
+    assert f"{PROGRAM} --history" in res.output

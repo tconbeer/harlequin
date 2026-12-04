@@ -40,11 +40,40 @@ _URI_PASSWORD = re.compile(r"://[^/?#@\s]*?:([^/?#@\s]+)@")
 
 _DSN_PASSWORD = re.compile(
     r"[\w.\-]*(?:" + _SECRET_NAME.pattern + r")[\w.\-]*"
-    r"\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([^&;\s]*))",
+    r"\s*=\s*(?:'((?:[^'\\]|\\[\s\S]?)*)(?:'|\Z)"
+    r"|\"((?:[^\"\\]|\\[\s\S]?)*)(?:\"|\Z)|([^&;\s]*))",
     re.IGNORECASE,
 )
 """`password=hunter2`, in a URL's query string or in libpq's space-separated
-pairs, quoted or bare."""
+pairs, quoted or bare. A backslash escapes the character after it, so `\\'`
+does not end the value. A quoted value that never closes runs to the end of
+the string."""
+
+_DSN_PASSWORD_UNESCAPED = re.compile(
+    r"[\w.\-]*(?:" + _SECRET_NAME.pattern + r")[\w.\-]*"
+    r"\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([^&;\s]*))",
+    re.IGNORECASE,
+)
+"""The same pairs with no escapes, so a quoted value ends at its first quote.
+Masking what either reading finds keeps malformed input from leaking."""
+
+_SQL_SECRET_LITERAL = re.compile(
+    r"[\w.]*(?:" + _SECRET_NAME.pattern + r"|key[_-]?id)[\w.]*"
+    r"\s*=?\s*'((?:[^']|'')*)'",
+    re.IGNORECASE,
+)
+"""A credential written into a statement: a name that reads like one, then a
+quoted literal. `create secret (… key_id 'AKIA…', secret '…')`, and `set
+s3_secret_access_key = '…'`. A doubled `''` is a quote inside the literal."""
+
+_SQL_SECRET_LITERAL_UNDOUBLED = re.compile(
+    r"[\w.]*(?:" + _SECRET_NAME.pattern + r"|key[_-]?id)[\w.]*"
+    r"\s*=?\s*'([^']*)'",
+    re.IGNORECASE,
+)
+"""The same literal ending at its first quote. A stray `''` in a statement
+that is still being typed makes the literal above run on into the next one's
+opening quote, and the next secret then sits outside it."""
 
 _TOO_SHORT_TO_HIDE = 4
 """Below this, substituting a secret into prose would mangle the message."""
@@ -111,8 +140,16 @@ def redact_conn_str(conn_str: Sequence[str]) -> list[str]:
     reporting:********@warehouse:5432/analytics` still answers the question a
     reader has, and the password it no longer carries was never part of the
     answer.
+
+    A `conn_str` is whatever a config file put under the key, so an item that
+    is not a string is masked whole rather than parsed for spans: this is the
+    last thing between a value and a terminal, and it may not raise on the way
+    past -- a crash report is one of the things that calls it.
     """
-    return [_mask_spans(item) for item in conn_str]
+    return [
+        _mask_spans(item, _secret_spans(item)) if isinstance(item, str) else REDACTED
+        for item in conn_str
+    ]
 
 
 def redact_text(text: str, secrets: Iterable[str] | None = None) -> str:
@@ -132,6 +169,17 @@ def redact_text(text: str, secrets: Iterable[str] | None = None) -> str:
     ):
         text = text.replace(secret, REDACTED)
     return text
+
+
+def redact_sql(sql: str) -> str:
+    """One statement with the credentials written into it masked.
+
+    A statement can carry one that no option describes and no caller
+    registered -- `attach 'postgres://user:pw@host'`, `create secret (…)` --
+    so the patterns run over it as well as the values this process was handed.
+    """
+    masked = redact_text(sql)
+    return _mask_spans(masked, _secret_spans(masked) + _sql_literal_spans(masked))
 
 
 def _declarations(
@@ -173,7 +221,7 @@ def _masked(value: Any) -> Any:
 def _secret_spans(conn_str: str) -> list[tuple[int, int, str]]:
     """Every `(start, end, value)` in one DSN that is a credential."""
     spans: list[tuple[int, int, str]] = []
-    for pattern in (_URI_PASSWORD, _DSN_PASSWORD):
+    for pattern in (_URI_PASSWORD, _DSN_PASSWORD, _DSN_PASSWORD_UNESCAPED):
         for match in pattern.finditer(conn_str):
             # one group per alternative the value could have been written as,
             # and exactly one of them matched
@@ -186,13 +234,30 @@ def _secret_spans(conn_str: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def _mask_spans(conn_str: str) -> str:
-    """One DSN with each credential in it replaced where it stands.
+def _sql_literal_spans(sql: str) -> list[tuple[int, int, str]]:
+    """Every `(start, end, value)` in one statement that is a credential."""
+    return [
+        (match.start(1), match.end(1), match.group(1))
+        for pattern in (_SQL_SECRET_LITERAL, _SQL_SECRET_LITERAL_UNDOUBLED)
+        for match in pattern.finditer(sql)
+        if match.group(1)
+    ]
+
+
+def _mask_spans(text: str, spans: Sequence[tuple[int, int, str]]) -> str:
+    """`text` with each of `spans` replaced where it stands.
 
     By position rather than by substitution, so a password that happens to
-    spell the host name does not take the host with it.
+    spell the host name does not take the host with it. Spans that overlap are
+    masked as one, since two patterns can find the same literal.
     """
-    masked = conn_str
-    for start, end, _ in sorted(_secret_spans(conn_str), reverse=True):
+    merged: list[list[int]] = []
+    for start, end, _ in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    masked = text
+    for start, end in reversed(merged):
         masked = masked[:start] + REDACTED + masked[end:]
     return masked

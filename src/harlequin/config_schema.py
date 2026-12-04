@@ -31,15 +31,18 @@ from typing import TYPE_CHECKING, Any, Container, Mapping, Sequence
 import msgspec
 
 from harlequin.config import (
-    CLI_ONLY_SESSION_KEYS,
-    CLI_ONLY_SSH_KEYS,
     DEFAULT_ADAPTER,
-    DEFAULT_CODE_EDITOR,
-    TUI_ONLY_KEYS,
-    VALID_CODE_EDITORS,
     Config,
     adapter_options_model,
     sluggify_option_name,
+)
+from harlequin.core_options import (
+    CLI_ONLY_SESSION_KEYS,
+    CLI_ONLY_SSH_KEYS,
+    CODE_EDITOR_HELP,
+    DEFAULT_CODE_EDITOR,
+    TUI_ONLY_KEYS,
+    VALID_CODE_EDITORS,
 )
 from harlequin.keymap import RawKeyBinding
 
@@ -100,9 +103,7 @@ TUI_ONLY_PROPERTIES: dict[str, dict[str, Any]] = {
         "type": "string",
         "enum": list(VALID_CODE_EDITORS),
         "default": DEFAULT_CODE_EDITOR,
-        "description": (
-            "The code editor to use in the query editor (default or vim). " + IDE_ONLY
-        ),
+        "description": f"{CODE_EDITOR_HELP} {IDE_ONLY}",
     },
 }
 

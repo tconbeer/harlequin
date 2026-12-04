@@ -396,6 +396,8 @@ three things it cannot avoid knowing about —
 
 - `--session NAME` (strip it; it is the client's own flag),
 - `-f -` / `--file -` (read stdin and send the bytes, because the server has no stdin),
+- `--session-status` (send it as its own frame; §4.10 is answered by the session rather
+  than by the command, and it must be answerable while a request is running),
 - nothing else —
 
 and forwards the rest opaquely. Every other flag, including `--help`, including a
@@ -677,10 +679,21 @@ release that forgot fails in the release PR rather than in a user's shell.
 
 ```json
 {"session":"prod","pid":8123,"version":"2.13.0","adapter":"duckdb",
- "connection":"/home/ted/warehouse.db","uptime_s":412,"requests":37,
- "state":"idle","queued":0,"transaction_mode":null,"ssh":null,
- "idle_timeout_s":1800,"expires_in_s":26988}
+ "connection":"/home/ted/warehouse.db","connection_options":{"read_only":true},
+ "uptime_s":412,"requests":37,"state":"idle","queued":0,
+ "transaction_mode":null,"ssh":null,"idle_timeout_s":1800,"expires_in_s":1788.4}
 ```
+
+`connection_options` is the rest of §4.4's identity — what a request's own
+connection options are compared against — masked by whatever each adapter declared
+`secret=`. It holds what the session was *given*: an option it never named is one
+its adapter defaulted for itself, which core cannot enumerate, so `read_only` appears
+only for a session started with it. `state` is `idle`, `busy`, or `unavailable` for a
+session whose connection a reset has to bring back. `idle_timeout_s` is the idle
+clock as it was set, and `expires_in_s` the sooner of the two countdowns — with
+the idle one left out while a request holds the connection, since a session in
+the middle of a query is not idle for any length of time yet. Either is null
+where the clock behind it is off.
 
 Answerable while a query is running (§4.5), which is what makes "is it hung or is it slow"
 a question with an answer. `transaction_mode` is on it because §5 says it has to be.
@@ -715,6 +728,16 @@ Three responses, and I would take all three:
    already exists on the contract, so this costs nothing and turns the worst failure mode
    into a visible one. A session sitting in an open transaction is a thing the caller
    should be told about every single time, not once.
+
+   **This premise does not hold, and PR 5 shipped the narrower thing instead.**
+   `transaction_mode` is the adapter's Auto/Manual *setting* — a plain attribute that
+   only `toggle_transaction_mode()` moves, which hsql never calls — so it says nothing
+   about whether a transaction is open, and a `begin` left open is silent. The worst
+   failure mode is therefore **not** visible, and `--session-reset` (item 3) is the only
+   thing in this design that answers it. Detecting an open transaction needs a new
+   member on the adapter contract, which is §7's "distinguished cancellation signal"
+   shape of change: additive, ecosystem-wide, and not this feature's to make. §9's PR 5
+   entry has what was shipped in its place.
 3. **`hsql --session prod --session-reset`** rolls back, closes, and reconnects, without
    restarting the process (so the imports are still warm). This is the escape hatch for
    "the agent left the session in a weird state," and it is a much better answer than
@@ -848,6 +871,15 @@ convenience.
 - **It overlaps M6.** §3.3 argues that is a reason to build this first and land MCP on top.
   If M6 is imminent, the sequencing question is real and should be settled before PR 1 —
   building both connection lifecycles would be the expensive mistake.
+- **A lifetime expiry mid-query leaves that query unreachable.** The expiry path is the
+  stop signal's, which closes the listener and unlinks the socket *before* it drains: the
+  request in flight is still answered, but for the rest of its run no cancel and no
+  `--session-status` can reach it, because both open a second connection to a path that
+  is gone. Under `SIGINT` an operator is present and knows what they just did; under
+  `--max-lifetime` it happens by itself, at eight hours, to whoever is mid-query. Draining
+  before the unlink would need care around a client racing in on the still-live socket,
+  so PR 5 left the ordering alone — but the docs should say that a lifetime expiry mid-query
+  leaves the query uninterruptible until it finishes.
 - **Idle servers as an operational nuisance.** Idle timeout defaults to 30m for this
   reason. Expect the first bug report to be "my session died between calls"; the answer is
   `--idle-timeout 0`, and the docs should say so before the report arrives.
@@ -885,22 +917,92 @@ them; everything after is additive and independently revertible.
    **`--session-reset` lands here too**, ahead of the rest of the lifecycle work: §6's
    fixture needs it to give each test a fresh session, so it is a dependency of the suite
    rather than a nicety, and the suite is the thing that proves it works.
-3. **Identity and rejection.** The server's recorded connection identity, the
+3. **Identity and rejection. Shipped.** The server's recorded connection identity, the
    differing-options rejection, client-side profile resolution against the client's cwd
-   (§4.2), `--session-status`. One question this PR settles that the first draft did not
-   ask: **whether `HARLEQUIN_CONFIG_PATH` travels with the request.** It is the caller's
-   intent in the same way `--config-path` is, and it is the one environment variable that
-   changes which config file a run reads — but forwarding it widens
-   `protocol.FORWARDED_ENV_VARS` past "what `--color auto` needs", which is the line PR 1
-   drew. Decide it here, with the rest of config resolution.
-4. **Cancellation.** `SIGINT` → cancel frame → `connection.cancel()`, the
+   (§4.2), `--session-status`. One question this PR settled that the first draft did not
+   ask: **whether `HARLEQUIN_CONFIG_PATH` travels with the request.** It does. It is the
+   caller's intent in the same way `--config-path` is, and a session that honored the flag
+   and ignored the variable would read a config file neither of them named — which is the
+   same failure §4.2 forwards the client's cwd to avoid. It widens
+   `protocol.FORWARDED_ENV_VARS` past "what `--color auto` needs", and the line that
+   replaces PR 1's is narrower than it looks: the two variables on it name *where a value
+   comes from* rather than being one, and neither is a credential.
+
+   Two things this PR settled that the plan did not name. **`--session-status` is not a
+   request**, because §4.5 promises it is answerable mid-query and a request cannot be:
+   a served invocation borrows the process's cwd, environment and streams for its whole
+   run, so a second one parsed alongside it would take them out from under a query. So
+   the client sends it as its own frame — a third thing its argv scan knows about — and
+   the server answers it off its own bookkeeping, which is the shape PR 4's cancel wants
+   anyway. It stays a declared click option so that `--help`, `--spec` and the partition
+   still describe it, and so a cold invocation is refused rather than ignored; and it
+   joins `CLI_ONLY_SESSION_KEYS`, because a profile could otherwise set it only for the
+   runs that never reach a session. The status's `transaction_mode` is **null while the
+   session is busy**: reading it means asking a driver a question on a second thread,
+   which is the thread-safety §4.5 refuses to assume. `idle_timeout_s` and `expires_in_s`
+   are null until PR 5 can answer them, rather than absent, so the document's shape does
+   not change under a caller.
+4. **Cancellation. Shipped.** `SIGINT` → cancel frame → `connection.cancel()`, the
    `IMPLEMENTS_CANCEL = False` path, and the DuckDB `fetchall() -> None` attribution.
-5. **Lifecycle and state hygiene.** `--idle-timeout`, `--max-lifetime`, transaction-mode
-   reporting, and the secret-on-a-server-command-line warning (§4.1).
-6. **Docs.** The "Headless & Agents" topic gains a session section written per §5.1, plus a
-   `SessionStart`-hook example and an `hsql --help` mention. Not optional and not last in
-   spirit — a feature that must be deliberately adopted is a feature that lives or dies by
-   its docs.
+
+   Two things this PR settled that the plan did not name. **The request id is the
+   client's, not the server's**: a server-assigned one would have to reach the client
+   before its query started, and the only frame ahead of a request is the handshake,
+   whose shape has to stay readable by every release for the §4.9 version check to
+   work — so it is a sixth section of the request, eight bytes from `os.urandom()`.
+   And **a request is cancellable from the moment its argv arrives, not from the moment
+   it takes its turn.** A caller who gives up while their request waits behind the one
+   ahead is cancelling something the session is holding, and nothing else would stop it
+   running when its turn came.
+
+   That makes the load-bearing invariant one about *windows*, because
+   `HarlequinConnection.cancel()` is connection-wide: the window in which a request is
+   registered and marked started has to be exactly the window in which it holds the
+   turnstile. Widen it at either end and a cancel naming a request that has already
+   finished interrupts whichever query holds the connection now — and marks *that* one's
+   bookkeeping not at all, so the empty, error-free result the interrupt produces is one
+   nobody can attribute and the caller reads as an empty table. Two things keep the
+   windows equal: the server releases a request from its bookkeeping *before* it leaves
+   the turnstile, and `cancel()` holds the lock a request takes to start across the
+   driver call, so nothing can start between the check and the interrupt. The client's
+   half of the same rule is that the send and the relay are under one `try`, or an
+   interrupt landing between them exits 130 having sent no cancel at all.
+5. **Lifecycle and state hygiene. Shipped.** `--idle-timeout`, `--max-lifetime`,
+   transaction-mode reporting, and the secret-on-a-server-command-line warning (§4.1).
+
+   Three things this PR settled that the plan did not name. **A status poll is not
+   use of a session**, so it does not touch the idle clock: an agent that watches a
+   session it has stopped sending queries to would otherwise keep the credential
+   open by watching it, which is the outcome the clock exists to prevent. The clock
+   is therefore *held* while a client is connected rather than *reset* when one
+   arrives — which is also what keeps a session from stopping under a client that
+   has connected and not yet said what it wants, since a `-f -` reads its script
+   after the handshake and nothing else can see such a client. (Review caught that:
+   the first cut counted parsed requests alone, and a slow producer upstream of
+   `-f -` got the socket unlinked under it.) **The
+   idle clock does not run while a request does**, and the lifetime clock does —
+   the first is about a session nobody wants and the second bounds the credential,
+   so a query that takes an hour is not idle and is not exempt either; a lifetime
+   that runs out mid-query stops the accept loop and lets the request in flight
+   finish, which is the path a stop signal already took, at the cost §8 now records.
+   And **the default a
+   transaction mode is compared against is the one the session connected in**,
+   re-read on every `--session-reset`, because the contract offers no way to ask an
+   adapter which of its modes is its default. Review then found the premise above it
+   does not hold either: the mode is a setting nothing hsql runs can move, so what
+   shipped reports a session moved **out of band** and makes no claim about open
+   work — §5 item 2 has the correction. A narrow feature honestly described, rather
+   than a safety net that is not there.
+6. **Docs. Shipped.** `/docs/hsql/sessions` on harlequin.sh, written per §5.1, with the
+   `SessionStart`-hook example on it. Not optional and not last in spirit — a feature that
+   must be deliberately adopted is a feature that lives or dies by its docs.
+
+   One thing this PR settled that the plan did not name: **the `hsql --help` mention was
+   already there**, since the flags became click options in PR 2 and the epilog gained a
+   Sessions block with them. What the docs owed instead was the two things `--help` cannot
+   hold: what a session *remembers* (§5), and the three pages that were true only of a cold
+   invocation — `psql.md`'s "no session variables" and "No Interactive Session", and the
+   tutorial's every-invocation-connects framing.
 
 M2 has shipped, and M3 with it. M4 is in flight in three releases and touches `cli.py`
 elsewhere (`--open`, the hooks, query history), so sequencing against it is a scheduling
@@ -932,5 +1034,5 @@ the first draft got wrong about the entry point.
   `hsql/timeout.py` is the precedent PR 4's cancellation attribution should follow (§4.6).
 - **The SSH options are in the partition** (§4.1), as connection-time, and the tunnel is
   part of what §4.7 calls a credential held open.
-- **`--session` waits for PR 2 to become a click option** (§9), and PR 3 has one more
-  question to answer about `HARLEQUIN_CONFIG_PATH`.
+- **`--session` waits for PR 2 to become a click option** (§9); PR 3 answered the
+  `HARLEQUIN_CONFIG_PATH` question with "it travels."

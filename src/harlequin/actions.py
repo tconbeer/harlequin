@@ -46,6 +46,18 @@ HARLEQUIN_ACTIONS = {
         description="Help",
         show=True,
     ),
+    "command_palette": Action(
+        target=None,
+        action="command_palette",
+        description="Commands",
+        show=True,
+        priority=True,
+    ),
+    "toggle_keys_panel": Action(
+        target=None,
+        action="toggle_keys_panel",
+        description="Keys",
+    ),
     "focus_next": Action(target=Screen, action="focus_next"),
     "focus_previous": Action(target=Screen, action="focus_previous"),
     "focus_query_editor": Action(
@@ -85,15 +97,36 @@ HARLEQUIN_ACTIONS = {
     "refresh_catalog": Action(
         target=None, action="refresh_catalog", description="Refresh Data Catalog"
     ),
+    "show_files": Action(target=None, action="show_files", description="Show Files"),
+    "show_s3": Action(target=None, action="show_s3", description="Show S3"),
     "run_query": Action(target=None, action="run_query", description="Run Query"),
     "cancel_query": Action(
         target=None, action="cancel_query", description="Cancel Query"
+    ),
+    "change_theme": Action(
+        target=None, action="change_theme", description="Change Theme"
+    ),
+    "toggle_transaction_mode": Action(
+        target=None,
+        action="toggle_transaction_mode",
+        description="Toggle Transaction Mode",
+    ),
+    "commit_transaction": Action(
+        target=None, action="commit_transaction", description="Commit Transaction"
+    ),
+    "rollback_transaction": Action(
+        target=None,
+        action="rollback_transaction",
+        description="Rollback Transaction",
     ),
     #######################################################
     # CodeEditor ACTIONS
     #######################################################
     "code_editor.new_buffer": Action(target=EditorCollection, action="new_buffer"),
     "code_editor.close_buffer": Action(target=EditorCollection, action="close_buffer"),
+    "code_editor.close_all_buffers": Action(
+        target=EditorCollection, action="close_all_buffers"
+    ),
     "code_editor.next_buffer": Action(target=EditorCollection, action="next_buffer"),
     "code_editor.run_query": Action(
         target=CodeEditor, action="submit", description="Run Query", show=True
@@ -107,13 +140,10 @@ HARLEQUIN_ACTIONS = {
     "code_editor.load_buffer": Action(
         target=CodeEditor, action="load", description="Open Query", show=True
     ),
-    # priority: a focused TextArea inserts any key that carries a printable
-    # character, and a terminal's alt+e carries an "e".
     "code_editor.launch_external_editor": Action(
         target=CodeEditor,
         action="launch_external_editor",
         description="Launch External Editor",
-        priority=True,
     ),
     "code_editor.find": Action(
         target=CodeEditor, action="find", description="Find", show=True
@@ -258,6 +288,9 @@ HARLEQUIN_ACTIONS = {
     "results_viewer.view_cell": Action(
         target=ResultsTable, action="view_cell", description="View Cell"
     ),
+    "results_viewer.jump_to_column": Action(
+        target=ResultsViewer, action="jump_to_column", description="Jump to Column"
+    ),
     "results_viewer.select_cursor": Action(target=ResultsTable, action="select_cursor"),
     # Moving the cursor
     "results_viewer.cursor_up": Action(target=ResultsTable, action="cursor_up"),
@@ -337,9 +370,24 @@ HARLEQUIN_ACTIONS = {
     # HistoryScreen ACTIONS
     #######################################################
     "history_screen.select_query": Action(
-        target=HistoryScreen, action="select", description="Select Query"
+        target=HistoryScreen,
+        action="select",
+        description="Select Query",
+        show=True,
+        # the filter input binds enter to its own submit, and the preview stops
+        # it before a binding is looked for
+        priority=True,
+    ),
+    "history_screen.toggle_filters": Action(
+        target=HistoryScreen,
+        action="toggle_filters",
+        description="Filter",
+        show=True,
     ),
     "history_screen.cancel": Action(
-        target=HistoryScreen, action="cancel", description="Cancel"
+        target=HistoryScreen,
+        action="cancel",
+        description="Cancel",
+        show=True,
     ),
 }

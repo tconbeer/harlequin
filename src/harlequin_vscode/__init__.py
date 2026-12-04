@@ -3,9 +3,11 @@ from harlequin.keymap import HarlequinKeyBinding, HarlequinKeyMap
 VSCODE_APP_BINDINGS = [
     HarlequinKeyBinding("ctrl+q", "quit"),
     HarlequinKeyBinding("f1", "help"),
+    HarlequinKeyBinding("ctrl+p", "command_palette"),
     HarlequinKeyBinding("f2", "focus_query_editor"),
     HarlequinKeyBinding("f5", "focus_results_viewer"),
     HarlequinKeyBinding("f6", "focus_data_catalog"),
+    HarlequinKeyBinding("f7", "toggle_keys_panel"),
     HarlequinKeyBinding("f8", "show_query_history"),
     HarlequinKeyBinding("ctrl+b,f9", "toggle_sidebar"),
     HarlequinKeyBinding("f10", "toggle_full_screen"),
@@ -88,6 +90,7 @@ VSCODE_RESULTS_VIEWER_BINDINGS = [
     HarlequinKeyBinding("ctrl+c", "results_viewer.copy_selection"),
     HarlequinKeyBinding("enter", "results_viewer.select_cursor"),
     HarlequinKeyBinding("space", "results_viewer.view_cell"),
+    HarlequinKeyBinding("ctrl+g", "results_viewer.jump_to_column"),
     HarlequinKeyBinding("up", "results_viewer.cursor_up"),
     HarlequinKeyBinding("down", "results_viewer.cursor_down"),
     HarlequinKeyBinding("left", "results_viewer.cursor_left"),
@@ -124,6 +127,7 @@ VSCODE_RESULTS_VIEWER_BINDINGS = [
 VSCODE_HISTORY_SCREEN_BINDINGS = [
     HarlequinKeyBinding("enter", "history_screen.select_query"),
     HarlequinKeyBinding("escape", "history_screen.cancel"),
+    HarlequinKeyBinding("ctrl+f", "history_screen.toggle_filters"),
 ]
 
 

@@ -168,11 +168,11 @@
         },
         "profile": {
           "type": "string",
-          "description": "Load a profile from an available config file. Options passed here take precedence over the profile's. Use the profile named None for Harlequin's defaults instead of the config file's default profile."
+          "description": "Select a profile from an available config file to load its values. Other options passed here will take precedence over those loaded from the profile. Use the special profile named None to use Harlequin's defaults, instead of the default profile specified in the config file."
         },
         "adapter": {
           "type": "string",
-          "description": "The installed adapter plug-in to connect with.",
+          "description": "The name of an installed database adapter plug-in to use to connect to the database at CONN_STR.",
           "default": "duckdb"
         },
         "read_only": {
@@ -200,20 +200,20 @@
               }
             }
           ],
-          "description": "A local forward, spelled as ssh -L takes one: LOCAL:HOST:REMOTE. Repeatable. Omit it when your ssh config has the LocalForward."
+          "description": "A local forward, spelled as ssh -L takes one: LOCAL:HOST:REMOTE. Repeat this option for more than one. Omit it when your ssh config already has the LocalForward."
         },
         "ssh_batch_mode": {
           "type": "boolean",
-          "description": "Fail rather than prompt for a passphrase, a password or a host key. ssh's own BatchMode; set it in scripts, CI and cron.",
+          "description": "Fail rather than prompt for a passphrase, a password or a host key. ssh's own BatchMode.",
           "default": false
         },
         "ssh_timeout": {
           "type": "number",
-          "description": "Seconds to wait for the tunnel's forwards. [default: 60]"
+          "description": "Seconds to wait for the tunnel's forwards. Default is 60."
         },
         "config_path": {
           "type": "string",
-          "description": "Use this config file instead of the ones hsql discovers."
+          "description": "By default, Harlequin finds files named .harlequin.toml in the current directory and the home directory (~) and merges them. Use this option to specify the full path to a config file at a different location."
         },
         "config_mode": {
           "type": "string",
@@ -239,6 +239,15 @@
           "type": "string",
           "description": "Where in the catalog --catalog looks, and what --catalog-search searches under. Dotted segments, named by the adapter; the top of the catalog by default. A trailing * filters a --catalog listing."
         },
+        "history": {
+          "type": "boolean",
+          "description": "List the queries harlequin and hsql have run, newest first, and exit without running SQL. --limit says how many; -P, -a or a CONN_STR narrows it to one database.",
+          "default": false
+        },
+        "history_search": {
+          "type": "string",
+          "description": "List the logged queries whose SQL contains TERM, newest first, and exit without running SQL. Scoped like --history."
+        },
         "spec": {
           "type": "boolean",
           "description": "Every option here, plus every installed adapter's, as JSON. -a narrows it to one adapter.",
@@ -263,6 +272,16 @@
           "type": "number",
           "description": "With --serve: a request waits at most SECONDS for the one before it, then exits 4 without reaching the database. [default: no limit]"
         },
+        "idle_timeout": {
+          "type": "number",
+          "description": "With --serve: stop the session once it has gone SECONDS with no request. 0 for a session that waits as long as it takes.",
+          "default": 1800.0
+        },
+        "max_lifetime": {
+          "type": "number",
+          "description": "With --serve: stop the session SECONDS after it connected, whatever it is doing; a request already running finishes first. 0 for a session that runs until something stops it.",
+          "default": 28800.0
+        },
         "limit": {
           "type": "integer",
           "description": "Maximum rows fetched per result set. -1 for no limit.",
@@ -286,6 +305,11 @@
           "description": "What to do when a statement fails.",
           "default": "stop"
         },
+        "no_write_history": {
+          "type": "boolean",
+          "description": "Do not record this run's queries in the query history that Harlequin and hsql share.",
+          "default": false
+        },
         "stats": {
           "type": "boolean",
           "description": "Write a one-line JSON summary to stderr.",
@@ -304,24 +328,6 @@
         "theme": {
           "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
         },
-        "keymap_name": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
-        "show_files": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
-        "show_s3": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
-        "locale": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
-        "no_download_tzdata": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
-        "viewer_max_rows": {
-          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
-        },
         "code_editor": {
           "type": "string",
           "enum": [
@@ -330,6 +336,24 @@
           ],
           "default": "default",
           "description": "The code editor to use in the query editor (default or vim). Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "viewer_max_rows": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "show_files": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "show_s3": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "keymap_name": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "locale": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
+        },
+        "no_download_tzdata": {
+          "description": "Read by the harlequin IDE; hsql ignores it. See `harlequin --help`."
         }
       }
     },

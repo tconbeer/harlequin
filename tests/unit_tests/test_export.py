@@ -29,6 +29,17 @@ from harlequin.options import HarlequinCopyFormat, SelectOption
 TEXT_FORMATS = ["csv", "tsv", "json", "jsonl", "ndjson"]
 BINARY_FORMATS = ["parquet", "orc", "feather", "arrow"]
 GZIP_MAGIC = b"\x1f\x8b"
+FEATHER_V1_MAGIC = b"FEA1"
+FEATHER_V2_MAGIC = b"ARROW1"
+
+FEATHER_DIALOG = {
+    option.name: getattr(option, "default", None)
+    for fmt in HARLEQUIN_COPY_FORMATS
+    if fmt.name == "feather"
+    for option in fmt.options
+}
+"""Every Feather option the copy dialog declares, at the value an untouched
+widget holds. The dialog sends all of them, touched or not."""
 
 NEEDS_ORC_READER = pytest.mark.skipif(
     sys.platform == "win32",
@@ -179,6 +190,21 @@ class TestJsonOptions:
             data, "json"
         )
 
+    @pytest.mark.parametrize(
+        ("option_name", "value", "expected"),
+        [
+            ("date_format", "'%Y'", b'"d":"\'2024\'"'),
+            ("timestamp_format", "'%H:%M'", b'"ts":"\'12:30\'"'),
+        ],
+        ids=["date_format", "timestamp_format"],
+    )
+    def test_a_quote_in_a_format_string_is_part_of_the_format(
+        self, dated: pa.Table, option_name: str, value: str, expected: bytes
+    ) -> None:
+        """These two are free text the copy dialog sends verbatim, and this is
+        the writer that reaches duckdb as SQL text."""
+        assert expected in to_bytes(dated, "json", {option_name: value})
+
 
 class TestParquetOptions:
     @pytest.mark.parametrize(
@@ -222,6 +248,20 @@ class TestOrcOptions:
         with pytest.raises(HarlequinCopyError):
             write_file(data, tmp_path / "out.orc", "orc", {"bloom_filter_columns": "a"})
 
+    @NEEDS_ORC_READER
+    def test_a_column_of_the_null_type_is_written(self, tmp_path: Path) -> None:
+        """ORC has no null type, which is what duckdb gives an untyped NULL."""
+        data = pa.table(
+            {
+                "n": pa.nulls(2),
+                "l": pa.array([[None], None], type=pa.list_(pa.null())),
+                "s": pa.array([{"x": None}, None], type=pa.struct([("x", pa.null())])),
+            }
+        )
+        path = tmp_path / "out.orc"
+        write_file(data, path, "orc", {})
+        assert po.read_table(str(path)).to_pydict() == data.to_pydict()
+
 
 class TestFeatherOptions:
     @pytest.mark.parametrize("codec", ["uncompressed", "lz4", "zstd"])
@@ -247,6 +287,35 @@ class TestFeatherOptions:
         path = tmp_path / "out.feather"
         write_file(data, path, "feather", {"version": int(version)})
         assert pf.read_table(str(path)).to_pydict() == data.to_pydict()
+
+    @pytest.mark.parametrize(
+        ("version", "magic"), [("1", FEATHER_V1_MAGIC), ("2", FEATHER_V2_MAGIC)]
+    )
+    def test_the_version_the_dialog_sends_is_the_version_written(
+        self, data: pa.Table, tmp_path: Path, version: str, magic: bytes
+    ) -> None:
+        """The dialog's Select holds its choices as text, and pyarrow writes the
+        legacy V1 format for any `version` that is not the integer 2."""
+        path = tmp_path / "out.feather"
+        write_file(data, path, "feather", {**FEATHER_DIALOG, "version": version})
+        assert path.read_bytes().startswith(magic)
+        assert pf.read_table(str(path)).to_pydict() == data.to_pydict()
+
+    @pytest.mark.parametrize("codec", ["lz4", "zstd"])
+    def test_the_compression_the_dialog_sends_changes_the_file(
+        self, data: pa.Table, tmp_path: Path, codec: str
+    ) -> None:
+        """Compression is a V2 feature, so a write that fell back to V1 drops it,
+        and drops it silently: pyarrow only refuses the keyword when it knows it
+        is writing V1."""
+        plain = tmp_path / "plain.feather"
+        compressed = tmp_path / f"{codec}.feather"
+        write_file(data, plain, "feather", FEATHER_DIALOG)
+        write_file(
+            data, compressed, "feather", {**FEATHER_DIALOG, "compression": codec}
+        )
+        assert compressed.read_bytes() != plain.read_bytes()
+        assert pf.read_table(str(compressed)).to_pydict() == data.to_pydict()
 
     def test_a_number_that_is_not_one_is_an_error(
         self, data: pa.Table, tmp_path: Path
@@ -427,6 +496,19 @@ class TestDestinationPaths:
         path = tmp_path / "exports" / "nested" / "out.csv"
         write_file(data, path, "csv")
         assert path.is_file()
+
+    @pytest.mark.parametrize("format_name", TEXT_FORMATS + BINARY_FORMATS)
+    def test_a_quote_in_the_path_is_part_of_the_name(
+        self, data: pa.Table, tmp_path: Path, format_name: str
+    ) -> None:
+        """`Bob's exports` is a folder, and every writer can write into it.
+
+        Every format is here because the path is a value to all of them: what a
+        file may be called is not something two formats get to disagree about.
+        """
+        path = tmp_path / "Bob's exports" / f"out.{format_name}"
+        write_file(data, path, format_name)
+        assert path.stat().st_size > 0
 
 
 class TestSuffixes:

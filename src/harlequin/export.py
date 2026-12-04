@@ -186,28 +186,26 @@ def _export_json(
 ) -> None:
     import duckdb
 
-    array = ", ARRAY TRUE" if kwargs.get("array") else ""
-    compression = (
-        f", COMPRESSION {kwargs.get('compression')}"
-        if kwargs.get("compression")
-        else ""
-    )
-    date_format = (
-        f", DATEFORMAT '{kwargs.get('''date_format''')}'"
-        if kwargs.get("date_format")
-        else ""
-    )
-    ts_format = (
-        f", TIMESTAMPFORMAT '{kwargs.get('''timestamp_format''')}'"
-        if kwargs.get("timestamp_format")
-        else ""
-    )
+    # the one writer reached as SQL text, so every value in the statement is
+    # bound: a path or a format string holding a single quote would end the
+    # literal it sits in, and duckdb would refuse to parse the rest.
+    array_clause = ", ARRAY TRUE" if kwargs.get("array") else ""
+    option_clauses = ""
+    bound_values: list[str] = [dest_path]
+    for keyword, option_name in (
+        ("COMPRESSION", "compression"),
+        ("DATEFORMAT", "date_format"),
+        ("TIMESTAMPFORMAT", "timestamp_format"),
+    ):
+        value = kwargs.get(option_name)
+        if value:
+            option_clauses += f", {keyword} ?"
+            bound_values.append(str(value))
     try:
         duckdb.execute(
-            f"copy (select * from data) to '{dest_path}' "
-            "(FORMAT JSON"
-            f"{array}{compression}{date_format}{ts_format}"
-            ")"
+            "copy (select * from data) to ? "
+            f"(FORMAT JSON{array_clause}{option_clauses})",
+            bound_values,
         )
     except (duckdb.Error, OSError) as e:
         raise HarlequinCopyError(
@@ -235,6 +233,37 @@ def _export_parquet(
         ) from e
 
 
+def _writable_by_orc(data_type: "pa.DataType") -> "pa.DataType":
+    """The type with every null type in it replaced by int32, which ORC can write.
+
+    duckdb types an untyped NULL as NULL, which reaches Arrow as the null type.
+    """
+    import pyarrow as pa
+
+    if data_type == pa.null():
+        return pa.int32()
+    if isinstance(data_type, pa.StructType):
+        return pa.struct(
+            [field.with_type(_writable_by_orc(field.type)) for field in data_type]
+        )
+    if isinstance(data_type, pa.MapType):
+        return pa.map_(
+            data_type.key_field.with_type(_writable_by_orc(data_type.key_type)),
+            data_type.item_field.with_type(_writable_by_orc(data_type.item_type)),
+        )
+    if isinstance(data_type, (pa.ListType, pa.LargeListType)):
+        list_type = pa.list_ if isinstance(data_type, pa.ListType) else pa.large_list
+        return list_type(
+            data_type.value_field.with_type(_writable_by_orc(data_type.value_type))
+        )
+    if isinstance(data_type, pa.FixedSizeListType):
+        return pa.list_(
+            data_type.value_field.with_type(_writable_by_orc(data_type.value_type)),
+            data_type.list_size,
+        )
+    return data_type
+
+
 def _export_orc(
     data: "pa.Table",
     dest_path: str,
@@ -248,6 +277,7 @@ def _export_orc(
     bloom_filter_fpp: float | str = 0.05,
     **kwargs: Any,
 ) -> None:
+    import pyarrow as pa
     import pyarrow.lib as pl
     import pyarrow.orc as po
 
@@ -267,8 +297,11 @@ def _export_orc(
             title=("Arrow raised an error when writing your data to an ORC file."),
         ) from e
     try:
+        writable_schema = pa.schema(
+            [field.with_type(_writable_by_orc(field.type)) for field in data.schema]
+        )
         po.write_table(
-            data,
+            data.cast(writable_schema),
             dest_path,
             batch_size=batch_size,
             compression_block_size=compression_block_size,
@@ -293,6 +326,7 @@ def _export_feather(
     compression: str | None = None,
     compression_level: str | int | None = None,
     chunksize: str | int | None = None,
+    version: str | int = 2,
     **kwargs: Any,
 ) -> None:
     import pyarrow.feather as pf
@@ -301,11 +335,20 @@ def _export_feather(
     try:
         compression_level = int(compression_level) if compression_level else None
         chunksize = int(chunksize) if chunksize else None
+        # pyarrow writes V2 only when `version` equals the integer 2, and the
+        # legacy V1 format for anything else, so the string the copy dialog
+        # sends has to be a number before it gets there.
+        version = int(version)
     except (ValueError, TypeError, KeyError) as e:
         raise HarlequinCopyError(
             str(e),
             title=("Arrow raised an error when writing your data to a Feather file."),
         ) from e
+
+    # "uncompressed" is the dialog's way of asking for no compression, which the
+    # V1 writer spells `None`; pyarrow rejects the keyword outright.
+    if version == 1 and compression == "uncompressed":
+        compression = None
 
     try:
         pf.write_feather(
@@ -314,6 +357,7 @@ def _export_feather(
             compression=compression,
             compression_level=compression_level,
             chunksize=chunksize,
+            version=version,
             **kwargs,
         )
     except (pl.ArrowException, OSError, IOError, TypeError, ValueError) as e:

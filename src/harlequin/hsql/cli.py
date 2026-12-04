@@ -22,24 +22,27 @@ the profile. None of them names an adapter either, and the command carries no
 connection options at all, except for `--config init`: the
 options it writes into a profile are the ones an adapter declares. `--catalog`
 and `--catalog-search` are the modes that do connect, so they take a profile and an
-adapter exactly as a run does. Modes are options rather than subcommands
+adapter exactly as a run does; `--history` and `--history-search` take both too, and
+connect with neither -- the adapter is built only to name the connection whose logged
+queries to report. Modes are options rather than subcommands
 because `CONN_STR` is positional: `hsql catalog` and a DuckDB file named
 `catalog` would have needed a rule, and `--catalog` needs none. They are
 mutually exclusive, and each lives in `harlequin.hsql.modes`, imported by the
 callback when it is chosen.
 
 A **session** is the fourth shape, and it is two roles of this one command.
-`--serve NAME` connects and then holds the connection, answering invocations
-sent to it over a socket; `--session NAME` is such an invocation, and it is the
-client in `harlequin.hsql.client` that carries it there, forwarding argv
-verbatim. So the server parses every served request with this same command,
-and what tells the callback it is answering for a session is `ctx.obj`. Every
-option here is in exactly one of three groups, decided by when its question
-can be answered: connection-time (`CONN_STR`, `-a`, `-P`, the SSH options,
-every adapter's), per-request (`-c`, `--format`, every mode), and
-server-lifetime (`--queue-timeout`). `--serve` refuses the second group and a
-served request refuses the third, and each refusal names the invocation the
-option belongs on.
+`--serve NAME` connects and holds the connection, running invocations sent to
+it over a socket; `--session NAME` is such an invocation, carried there by the
+client in `harlequin.hsql.client`, which forwards argv verbatim. The server
+parses every served request with this same command, and `ctx.obj` carries the
+session into the callback. Every option is in exactly one group, which it
+declares in `harlequin.core_options` along with the rest of what this command
+takes: connection-time (`CONN_STR`, `-a`, `-P`, the SSH options, every
+adapter's), per-request (`-c`, `--format`, every mode), and server-lifetime
+(`--queue-timeout`, `--idle-timeout`, `--max-lifetime`). `--serve` refuses the
+second group and every other invocation refuses the third; each refusal names
+the invocation the option belongs on. `docs/cli-options.md` is the reference,
+and the checklist for adding one.
 """
 
 from __future__ import annotations
@@ -67,18 +70,29 @@ from typing import (
 import click
 
 from harlequin.config import (
-    CLI_ONLY_SESSION_KEYS,
-    CLI_ONLY_SSH_KEYS,
     DEFAULT_ADAPTER,
-    DEFAULT_SSH_TIMEOUT,
-    SSH_KEYS,
-    TUI_ONLY_KEYS,
-    UNLIMITED,
     merge_profile_with_cli,
     parse_profile_options,
     parse_row_count,
     parse_seconds,
+    sluggify_option_name,
+    take_no_write_history,
     take_ssh_keys,
+)
+from harlequin.core_options import (
+    CLI_ONLY_SESSION_KEYS,
+    CLI_ONLY_SSH_KEYS,
+    CONNECTION_OPTIONS,
+    DEFAULT_FORMAT,
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_LIMIT,
+    DEFAULT_MAX_LIFETIME,
+    HSQL,
+    PER_REQUEST_OPTIONS,
+    SERVER_OPTIONS,
+    SSH_KEYS,
+    TUI_ONLY_KEYS,
+    attach_core_options,
 )
 from harlequin.exception import (
     HarlequinCatalogPathError,
@@ -97,7 +111,7 @@ from harlequin.hsql import diagnostics, output
 from harlequin.hsql.diagnostics import ExitCode
 from harlequin.hsql.modes import CONFIG_MODES, INIT
 from harlequin.plugins import adapter_names, load_adapter
-from harlequin.redact import hide_secrets_in
+from harlequin.redact import hide_secrets_in, redact_profile
 
 if TYPE_CHECKING:
     from harlequin.adapter import HarlequinAdapter, HarlequinConnection
@@ -105,24 +119,16 @@ if TYPE_CHECKING:
     from harlequin.hsql.timeout import Deadline
     from harlequin.layout import LayoutOptions
     from harlequin.navigate import CatalogPath
+    from harlequin.options import AbstractOption
     from harlequin.query import ExecutedStatement, OnError, ResultSet, RowLimit
+    from harlequin.query_log import QueryLog, Status
     from harlequin.ssh import SshTunnel
     from harlequin.statements import Statement
 
 T = TypeVar("T")
 
-PROGRAM = "hsql"
-
-DEFAULT_FORMAT = "table"
-
-DEFAULT_LIMIT = 500
-"""Small on purpose: fetching a million rows to print forty of them is waste.
-
-`--limit` is the *hard* limit -- `cursor.set_limit()`, so fewer rows leave the
-database -- and it is the same promise the `limit` key makes in the IDE. `-1`
-is unlimited, and `0` fetches a header and no rows, which is how a caller asks
-what a query's columns are.
-"""
+PROGRAM = HSQL
+"""This command, as it names itself and as it declares its options."""
 
 SHORTHANDS = {
     "csv": "csv",
@@ -136,61 +142,12 @@ SHORTHANDS = {
 SOURCES = f"{__name__}.sources"
 """Context key under which `-c` and `-f` record themselves, in order."""
 
-CONNECTION_OPTIONS = frozenset({"conn_str", "adapter", "read_only", *SSH_KEYS})
-"""Answered once, when a connection is opened -- so `--serve` takes them and a
-served request may not. Every adapter option is one too, by
-`_is_connection_option()`: the command declares none of them itself."""
-
-CONFIG_OPTIONS = frozenset({"profile", "config_path"})
-"""Which file and which profile the other options are read from.
-
-Not connection-time, though a profile usually holds connection-time keys:
-these name where values come from rather than being values, so which group
-one belongs to is decided by what it resolves to. A profile of nothing but
-`format` and `limit` is per-request whichever way it was named, which is what
-lets a served `-P` behave the way a discovered `default_profile` does.
-"""
-
-SERVER_OPTIONS = frozenset({"queue_timeout"})
-"""Answered once, and only a server has one to answer."""
-
-ROLE_OPTIONS = frozenset({"serve", "session"})
-"""The two spellings that say which process an invocation is."""
-
-PER_REQUEST_OPTIONS = frozenset(
-    {
-        "command",
-        "file",
-        "output",
-        "format",
-        *SHORTHANDS,
-        "vertical",
-        "tuples_only",
-        "no_align",
-        "no_header",
-        "no_footer",
-        "null_string",
-        "timeout",
-        "config_mode",
-        "catalog",
-        "catalog_search",
-        "path",
-        "spec",
-        "info",
-        "skill",
-        "session_reset",
-        "limit",
-        "display_rows",
-        "result",
-        "on_error",
-        "stats",
-        "color",
-        "version",
-    }
-)
-"""Answered on every invocation, so a session's client sends them and
-`--serve` takes none. `tests/unit_tests/test_hsql_serve.py` pins the four
-groups to the command: every parameter is in exactly one."""
+SERVER_OPTION_BOUNDS = {
+    "queue_timeout": "how long a request waits for the one before it",
+    "idle_timeout": "how long a session sits with nothing to do",
+    "max_lifetime": "how long a session runs at all",
+}
+"""What each of them bounds, for the error that refuses it anywhere else."""
 
 
 def build_cli(argv: Sequence[str]) -> click.Command:
@@ -205,15 +162,6 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         argv,
         installed,
         program=PROGRAM,
-        # the modes, so that the pass can decline to read a profile for a
-        # command that is not going to connect with one
-        extra_options=[
-            click.Option(["--config"]),
-            click.Option(["--spec"], is_flag=True),
-            click.Option(["--info"], is_flag=True),
-            click.Option(["--skill"], is_flag=True),
-            click.Option(["--session-reset"], is_flag=True),
-        ],
         # A mode reports on what is installed or configured rather than
         # connecting with it, so there is no profile to read for one. `--config`
         # reads the files itself and reports what it finds wrong with them under
@@ -221,15 +169,17 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         # about the first file it stumbled on, and `--info` reports one as part
         # of its answer; `--spec` describes the command, which a config file it
         # could not read has no bearing on.
-        # `--session-reset` asks a running session to reconnect with whatever
-        # it connected with, so it takes no profile and no adapter either.
+        # `--session-reset` reconnects with what the session already has, and
+        # `--session-status` reads its state, so neither takes a profile or an
+        # adapter.
         needs_profile=lambda params: (
             not (
-                params.get("config") is not None
+                params.get("config_mode") is not None
                 or params.get("spec")
                 or params.get("info")
                 or params.get("skill")
                 or params.get("session_reset")
+                or params.get("session_status")
             )
         ),
         # `--config init` is the mode that needs an adapter without a profile:
@@ -238,11 +188,12 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         # the adapter's options are half of what it writes.
         needs_adapter=lambda params: (
             not (
-                _reports_config(params.get("config"))
+                _reports_config(params.get("config_mode"))
                 or params.get("spec")
                 or params.get("info")
                 or params.get("skill")
                 or params.get("session_reset")
+                or params.get("session_status")
             )
         ),
         # bare `hsql` renders help, so it names no adapter either
@@ -263,305 +214,6 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         no_args_is_help=True,
         epilog=_epilog(installed, found.adapter),
     )
-    @click.version_option(package_name="harlequin", prog_name=PROGRAM)
-    @click.argument("conn_str", nargs=-1)
-    @click.option(
-        "-c",
-        "--command",
-        multiple=True,
-        callback=_record_source,
-        help="Execute SQL. Repeatable.",
-    )
-    @click.option(
-        "-f",
-        "--file",
-        multiple=True,
-        callback=_record_source,
-        metavar="PATH",
-        help="Execute SQL from a file, or from stdin for `-`. Repeatable.",
-    )
-    @click.option(
-        "-o",
-        "--output",
-        metavar="PATH",
-        help="Write results to PATH instead of stdout. Accepts a file or directory.",
-    )
-    # long spelling only: -F is psql's --field-separator, and a flag that sets
-    # a delimiter in one command and picks a format in the other is a mistake
-    # waiting for a script. The shorthand flags below cover the common choices.
-    @click.option(
-        "--format",
-        default=DEFAULT_FORMAT,
-        show_default=True,
-        metavar="NAME",
-        type=click.Choice(output.format_names(), case_sensitive=False),
-        help="Output format. See below for the list.",
-    )
-    @click.option("--csv", is_flag=True, help="Shorthand for --format csv.")
-    @click.option("--json", is_flag=True, help="Shorthand for --format json.")
-    @click.option("--jsonl", is_flag=True, help="Shorthand for --format jsonl.")
-    @click.option("--markdown", is_flag=True, help="Shorthand for --format markdown.")
-    @click.option(
-        "-x",
-        "--vertical",
-        is_flag=True,
-        help="Shorthand for --format vertical. As in psql.",
-    )
-    @click.option(
-        "-t",
-        "--tuples-only",
-        is_flag=True,
-        help="Rows only: no header, no footer. As in psql.",
-    )
-    @click.option(
-        "-A", "--no-align", is_flag=True, help="Unaligned output. As in psql."
-    )
-    @click.option(
-        "--no-header", is_flag=True, help="Omit the header row, keeping other chrome."
-    )
-    @click.option(
-        "--no-footer",
-        is_flag=True,
-        help="Omit the row-count footer, keeping other chrome.",
-    )
-    @click.option(
-        "--null-string",
-        metavar="TEXT",
-        help="Render NULL as TEXT. Defaults to NULL for text formats, empty for csv.",
-    )
-    @click.option(
-        "-P",
-        "--profile",
-        help=(
-            "Load a profile from an available config file. Options passed here take "
-            "precedence over the profile's. Use the profile named None for "
-            "Harlequin's defaults instead of the config file's default profile."
-        ),
-    )
-    @click.option(
-        "-a",
-        "--adapter",
-        default=DEFAULT_ADAPTER,
-        show_default=True,
-        metavar="NAME",
-        type=click.Choice(installed, case_sensitive=False),
-        help="The installed adapter plug-in to connect with.",
-    )
-    @click.option(
-        "-r",
-        "--read-only",
-        "read_only",
-        is_flag=True,
-        help=(
-            "Connect read-only, and refuse to run at all if the adapter cannot. "
-            "To check an adapter's capabilities, use --info."
-        ),
-    )
-    @click.option(
-        "--timeout",
-        metavar="SECONDS",
-        type=click.FloatRange(min=0, min_open=True),
-        help=(
-            "Cancel the run after SECONDS and exit 4. Refused if the adapter "
-            "cannot cancel a query; to check, use --info."
-        ),
-    )
-    @click.option(
-        "--ssh-host",
-        metavar="TEXT",
-        help=(
-            "Open an SSH tunnel to this destination first, and connect through "
-            "it. A Host alias, host, user@host or ssh://user@host:port, passed "
-            "to ssh verbatim."
-        ),
-    )
-    @click.option(
-        "--ssh-forward",
-        metavar="TEXT",
-        multiple=True,
-        help=(
-            "A local forward, spelled as ssh -L takes one: LOCAL:HOST:REMOTE. "
-            "Repeatable. Omit it when your ssh config has the LocalForward."
-        ),
-    )
-    @click.option(
-        "--ssh-batch-mode",
-        is_flag=True,
-        help=(
-            "Fail rather than prompt for a passphrase, a password or a host "
-            "key. ssh's own BatchMode; set it in scripts, CI and cron."
-        ),
-    )
-    @click.option(
-        "--ssh-allow-reuse",
-        is_flag=True,
-        help=(
-            "When the local port is already bound, warn and connect through "
-            "the listener that has it instead of failing."
-        ),
-    )
-    @click.option(
-        "--ssh-timeout",
-        metavar="SECONDS",
-        type=click.FloatRange(min=0, min_open=True),
-        help=(
-            "Seconds to wait for the tunnel's forwards. "
-            f"[default: {DEFAULT_SSH_TIMEOUT:g}]"
-        ),
-    )
-    # existence is not click's to check: every mode that reads this path
-    # already refuses a file that is not there, naming it, and `--config init`
-    # is the one invocation whose whole job is to write a file that is not there
-    # yet.
-    @click.option(
-        "--config-path",
-        type=click.Path(dir_okay=False, resolve_path=True, path_type=Path),
-        envvar="HARLEQUIN_CONFIG_PATH",
-        show_envvar=True,
-        metavar="PATH",
-        help="Use this config file instead of the ones hsql discovers.",
-    )
-    @click.option(
-        "--config",
-        "config_mode",
-        metavar="MODE",
-        type=click.Choice(CONFIG_MODES, case_sensitive=False),
-        help=(
-            "Report on the config files hsql found, or write a profile into "
-            "one, and exit without running SQL. One of: "
-            f"{', '.join(CONFIG_MODES)}."
-        ),
-    )
-    @click.option(
-        "--catalog",
-        is_flag=True,
-        help=(
-            "List the catalog objects one level below --path, and exit without "
-            "running SQL."
-        ),
-    )
-    @click.option(
-        "--catalog-search",
-        metavar="TERM",
-        help=(
-            "Search the whole catalog, at every level, for objects whose "
-            "name contains TERM, and exit without running SQL. Not every "
-            "adapter can; see --info."
-        ),
-    )
-    @click.option(
-        "--path",
-        metavar="TEXT",
-        help=(
-            "Where in the catalog --catalog looks, and what --catalog-search "
-            "searches under. Dotted segments, named by the adapter; the top of "
-            "the catalog by default. A trailing * filters a --catalog listing."
-        ),
-    )
-    @click.option(
-        "--spec",
-        is_flag=True,
-        help=(
-            "Every option here, plus every installed adapter's, as JSON. "
-            "-a narrows it to one adapter."
-        ),
-    )
-    @click.option(
-        "--info",
-        is_flag=True,
-        help=(
-            "Versions, config files, the active profile, and what each "
-            "installed adapter declares it supports, as JSON. Connects to "
-            "nothing. -a narrows it to one adapter."
-        ),
-    )
-    @click.option(
-        "--skill",
-        is_flag=True,
-        help=(
-            "Write the Agent Skill for driving hsql, as markdown. -o installs "
-            "it: 'hsql --skill -o ~/.claude/skills/hsql/'."
-        ),
-    )
-    @click.option(
-        "--serve",
-        metavar="NAME",
-        help=(
-            "Connect, then hold the connection open as the session named NAME "
-            "and answer `--session NAME` invocations from it until stopped. "
-            "Takes connection options only. Not on native Windows."
-        ),
-    )
-    @click.option(
-        "--session",
-        metavar="NAME",
-        help=(
-            "Send this invocation to the running session named NAME, started "
-            "with --serve. HSQL_SESSION=NAME does the same for every "
-            "invocation, and runs without the session, with a warning, when "
-            "none is up."
-        ),
-    )
-    @click.option(
-        "--session-reset",
-        is_flag=True,
-        help=(
-            "Ask the session to close its connection and open a fresh one, "
-            "and exit without running SQL. Temp tables, settings and an open "
-            "transaction are gone. Needs --session."
-        ),
-    )
-    @click.option(
-        "--queue-timeout",
-        metavar="SECONDS",
-        type=click.FloatRange(min=0, min_open=True),
-        help=(
-            "With --serve: a request waits at most SECONDS for the one before "
-            "it, then exits 4 without reaching the database. [default: no "
-            "limit]"
-        ),
-    )
-    @click.option(
-        "--limit",
-        default=DEFAULT_LIMIT,
-        show_default=True,
-        metavar="N",
-        type=click.IntRange(min=UNLIMITED),
-        help="Maximum rows fetched per result set. -1 for no limit.",
-    )
-    @click.option(
-        "--display-rows",
-        metavar="N",
-        type=click.IntRange(min=UNLIMITED),
-        help=(
-            "Rows printed per result set by the text layouts. -1 for all rows. "
-            f"[default: {_default_display_rows()}]"
-        ),
-    )
-    @click.option(
-        "--result",
-        default="all",
-        show_default=True,
-        metavar="all|last|N",
-        help="Which result set(s) to emit.",
-    )
-    @click.option(
-        "--on-error",
-        default="stop",
-        show_default=True,
-        type=click.Choice(["stop", "continue"]),
-        help="What to do when a statement fails.",
-    )
-    @click.option(
-        "--stats", is_flag=True, help="Write a one-line JSON summary to stderr."
-    )
-    @click.option(
-        "--color",
-        default="never",
-        show_default=True,
-        type=click.Choice(["auto", "always", "never"]),
-        help="Color text output. `auto` follows the terminal and NO_COLOR.",
-    )
     @click.pass_context
     def inner_cli(
         ctx: click.Context,
@@ -574,9 +226,12 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         catalog: bool,
         catalog_search: str | None,
         path: str | None,
+        history: bool,
+        history_search: str | None,
         serve: str | None,
         session: str | None,
         session_reset: bool,
+        session_status: bool,
         **kwargs: Any,
     ) -> None:
         """Execute SQL and exit.
@@ -618,13 +273,23 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         for key in TUI_ONLY_KEYS:
             values.pop(key, None)
 
-        # the session this invocation is answered by, when a server built
-        # this command to answer it
+        # the session serving this invocation, when a server built the command
         served: Served | None = ctx.obj
+        adapter_options = (
+            adapter_cls.ADAPTER_OPTIONS if adapter_cls is not None else None
+        )
+        connection_keys = connection_option_names(adapter_options)
         _refuse_session_keys_from_a_profile(ctx, values)
         # a mode that reads no database is not the session's business: it
         # runs where the caller is, with the options the caller typed
-        connects = not (skill or info or spec or config_mode is not None)
+        connects = not (
+            skill
+            or info
+            or spec
+            or config_mode is not None
+            or history
+            or history_search is not None
+        )
         if serve is not None and (session is not None or served is not None):
             diagnostics.error(
                 "--serve starts a session and --session sends to one; pass one of them."
@@ -650,25 +315,42 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                 connects=connects,
                 profile=profile,
                 profile_config=profile_config,
+                values=values,
+                options=adapter_cls.ADAPTER_OPTIONS
+                if adapter_cls is not None
+                else None,
             )
-        elif "queue_timeout" in explicitly_set:
-            diagnostics.error(
-                "--queue-timeout is a --serve option: it bounds how long a "
-                "request waits for the one before it."
-            )
-            ctx.exit(ExitCode.USAGE)
+        else:
+            _refuse_server_options(ctx, typed=explicitly_set)
         raw_queue_timeout = values.pop("queue_timeout", None)
+        raw_idle_timeout = values.pop("idle_timeout", DEFAULT_IDLE_TIMEOUT)
+        raw_max_lifetime = values.pop("max_lifetime", DEFAULT_MAX_LIFETIME)
+        # what a session records about itself, taken before hsql's own keys
+        # come off `values`: the two halves have to read the same snapshot,
+        # or a request would be compared against something else
+        connection_identity = connection_options_in(values, connection_keys)
 
         # redact secrets in config values and CLI args
-        hide_secrets_in(
-            values, adapter_cls.ADAPTER_OPTIONS if adapter_cls is not None else None
-        )
+        hide_secrets_in(values, adapter_options)
+        if serve is not None:
+            _warn_about_a_secret_on_this_command_line(
+                ctx,
+                serve,
+                values=values,
+                typed=typed_options,
+                options=adapter_options,
+            )
 
         # every key hsql owns comes off here; whatever is left is the adapter's
         conn_str: Sequence[str] | str = values.pop("conn_str", tuple())
         if isinstance(conn_str, str):
             conn_str = (conn_str,)
         adapter: str = values.pop("adapter", DEFAULT_ADAPTER)
+        # the SQL to run, read from `sources` in the order it was typed. Off the
+        # config here because what is left of it is the adapter's, and because
+        # it is hashed into the connection's id.
+        values.pop("command", None)
+        values.pop("file", None)
         destination = _Destination.parse(values.pop("output", None))
         result_spec: str = str(values.pop("result", "all"))
         raw_on_error = str(values.pop("on_error", "stop"))
@@ -679,6 +361,12 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         on_error: OnError = "continue" if raw_on_error == "continue" else "stop"
         read_only: bool = bool(values.pop("read_only", False))
         ssh_config: dict[str, Any] = {}
+        try:
+            # per-request, so a served invocation answers it for itself
+            no_write_history = take_no_write_history(values)
+        except HarlequinConfigError as e:
+            diagnostics.report_error(e)
+            ctx.exit(ExitCode.USAGE)
         if served is not None and connects:
             # the session connected when it started, through whatever tunnel
             # it has, as whichever adapter it was given: a profile discovered
@@ -689,7 +377,6 @@ def build_cli(argv: Sequence[str]) -> click.Command:
             read_only = False
         else:
             try:
-                # off the config either way: what is left of it is the adapter's
                 ssh_config = take_ssh_keys(values, typed=explicitly_set)
             except HarlequinConfigError as e:
                 diagnostics.report_error(e)
@@ -719,12 +406,15 @@ def build_cli(argv: Sequence[str]) -> click.Command:
             ctx,
             catalog=catalog,
             catalog_search=catalog_search,
+            history=history,
+            history_search=history_search,
             config_mode=config_mode,
             spec=spec,
             info=info,
             skill=skill,
             serve=serve,
             session_reset=session_reset,
+            session_status=session_status,
         )
         if path is not None and not catalog and catalog_search is None:
             diagnostics.error("--path must be used with --catalog or --catalog-search.")
@@ -837,12 +527,82 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                 )
             )
 
+        if history or history_search is not None:
+            if history_search is not None and not history_search.strip():
+                # an unset shell variable, far more often than a deliberate ask
+                # for the whole store -- which is what --history is for.
+                diagnostics.error("--history-search needs a term to search for.")
+                ctx.exit(ExitCode.USAGE)
+            try:
+                history_limit = parse_row_count(raw_limit, key="--limit")
+            except HarlequinConfigError as e:
+                diagnostics.report_error(e)
+                ctx.exit(ExitCode.USAGE)
+            # a typed -P, -a or CONN_STR names one database and narrows the
+            # store to it; with none of them the answer is every connection
+            # this machine has used, because "I typed `hsql --history` and got
+            # someone else's idea of the default database" is the surprising
+            # one. All three read the command line rather than the merge, or a
+            # `default_profile` discovered in the working directory would be
+            # that idea.
+            named_a_database = (
+                profile is not None
+                or "adapter" in explicitly_set
+                or bool(kwargs.get("conn_str"))
+            )
+            history_connection: str | None = None
+            if named_a_database and ssh_config.get("ssh_host"):
+                # a tunneled connection is keyed by what its tunnel resolved,
+                # and resolving that means starting ssh. This mode connects to
+                # nothing, so it reports every connection rather than narrowing
+                # to an id that would match no row.
+                diagnostics.report_history_not_narrowed(ssh_config["ssh_host"])
+            elif named_a_database:
+                # built to be asked for its connection id, and never connected
+                # with: this mode opens no database but the store
+                history_connection = _keyed_connection(
+                    _adapter_instance(
+                        ctx,
+                        adapter=adapter,
+                        conn_str=conn_str,
+                        read_only=read_only,
+                        values=values,
+                    ),
+                    conn_str,
+                    values,
+                    tunnel=None,
+                )
+            ctx.exit(
+                _report_history(
+                    ctx,
+                    connection=history_connection,
+                    search=history_search,
+                    limit=history_limit,
+                    destination=destination,
+                    format_name=format_name,
+                    display_rows=raw_display_rows,
+                    tuples_only=tuples_only,
+                    no_align=no_align,
+                    no_header=no_header,
+                    no_footer=no_footer,
+                    null_string=null_string,
+                    color=_use_color(color_when, destination),
+                )
+            )
+
         # every mode below this connects to the database
+        if session_status:
+            diagnostics.error(
+                "--session-status reports on a running session. Name one with "
+                "--session NAME, or set HSQL_SESSION, and start it with "
+                f"'{PROGRAM} --serve NAME ...'."
+            )
+            ctx.exit(ExitCode.USAGE)
         if session_reset:
             if served is None:
                 diagnostics.error(
-                    "--session-reset asks a running session, and this invocation "
-                    "names none. Pass --session NAME, or set HSQL_SESSION."
+                    "--session-reset reconnects a running session. Name one "
+                    "with --session NAME, or set HSQL_SESSION."
                 )
                 ctx.exit(ExitCode.USAGE)
             ctx.exit(_reset_session(ctx, served))
@@ -864,6 +624,8 @@ def build_cli(argv: Sequence[str]) -> click.Command:
             timeout_seconds, abandon=None if served is None else served.abandon
         )
         queue_timeout = _timeout_seconds(ctx, raw_queue_timeout, key="--queue-timeout")
+        idle_timeout = _server_seconds(ctx, raw_idle_timeout, key="--idle-timeout")
+        max_lifetime = _server_seconds(ctx, raw_max_lifetime, key="--max-lifetime")
 
         if ssh_config.get("ssh_host"):
             # entered before the child exists: `start()` blocks for the whole
@@ -888,7 +650,17 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                     conn_str=conn_str,
                     read_only=read_only,
                     values=values,
+                    identity=connection_identity,
+                    options=adapter_cls.ADAPTER_OPTIONS
+                    if adapter_cls is not None
+                    else None,
+                    ssh=None if tunnel is None else tunnel.notice(),
                     queue_timeout=queue_timeout,
+                    idle_timeout=idle_timeout,
+                    max_lifetime=max_lifetime,
+                    implements_cancel=(
+                        adapter_cls is not None and adapter_cls.IMPLEMENTS_CANCEL
+                    ),
                 )
             )
 
@@ -898,13 +670,14 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                 # ahead of the connection, so it is said whether or not the
                 # database answers
                 diagnostics.report_limit_ignored("--catalog")
-            connection = _connection_for(
+            connection, _ = _connection_for(
                 ctx,
                 served,
                 adapter=adapter,
                 conn_str=conn_str,
                 read_only=read_only,
                 values=values,
+                tunnel=tunnel,
             )
             ctx.exit(
                 _under_deadline(
@@ -941,13 +714,14 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                 # ahead of the connection, so it is said whether or not the
                 # database answers
                 diagnostics.report_limit_ignored("--catalog-search")
-            connection = _connection_for(
+            connection, _ = _connection_for(
                 ctx,
                 served,
                 adapter=adapter,
                 conn_str=conn_str,
                 read_only=read_only,
                 values=values,
+                tunnel=tunnel,
             )
             ctx.exit(
                 _under_deadline(
@@ -1019,16 +793,29 @@ def build_cli(argv: Sequence[str]) -> click.Command:
             detect_overflow=limit is not None,
         )
 
-        connection = _connection_for(
+        connection, keyed_connection = _connection_for(
             ctx,
             served,
             adapter=adapter,
             conn_str=conn_str,
             read_only=read_only,
             values=values,
+            tunnel=tunnel,
         )
 
-        run = _Run(deadline=deadline)
+        from harlequin.query_log import QueryLog
+
+        query_log = QueryLog(
+            program=PROGRAM,
+            connection=keyed_connection,
+            profile=profile,
+            adapter=adapter,
+            enabled=not no_write_history,
+        )
+        # click closes the context however this run ends
+        ctx.call_on_close(query_log.close)
+
+        run = _Run(deadline=deadline, served=served, log=query_log)
         layout_options, file_options = _output_options(
             tuples_only=tuples_only,
             no_align=no_align,
@@ -1115,6 +902,10 @@ def build_cli(argv: Sequence[str]) -> click.Command:
                 run.timed_out = deadline.seconds
                 diagnostics.report_timeout(deadline.seconds)
 
+        if query_log.failure is not None:
+            # after the run, because the first write is what opens the store
+            diagnostics.report_query_log_failure(query_log.failure)
+
         if stats:
             diagnostics.report_stats(
                 status=run.status,
@@ -1130,6 +921,30 @@ def build_cli(argv: Sequence[str]) -> click.Command:
         ctx.exit(run.exit_code)
 
     cmd: click.Command = inner_cli
+    # the options this command declares, in `harlequin.core_options`, with the
+    # part of each that only this command can answer
+    attach_core_options(
+        cmd,
+        HSQL,
+        runtime_values={
+            "version_option": click.version_option(
+                package_name="harlequin", prog_name=PROGRAM
+            ),
+            "record_source": _record_source,
+            "formats": click.Choice(output.format_names(), case_sensitive=False),
+            "adapters": click.Choice(installed, case_sensitive=False),
+            "config_modes": click.Choice(CONFIG_MODES, case_sensitive=False),
+            "config_mode_help": (
+                "Report on the config files hsql found, or write a profile into "
+                "one, and exit without running SQL. One of: "
+                f"{', '.join(CONFIG_MODES)}."
+            ),
+            "display_rows_help": (
+                "Rows printed per result set by the text layouts. -1 for all rows. "
+                f"[default: {_default_display_rows()}]"
+            ),
+        },
+    )
     if adapter_cls is not None and found.adapter is not None:
         # what is left of the profile once this command's own options are out
         # of it belongs to the adapter, which is about to be handed it
@@ -1157,12 +972,15 @@ def _one_mode(
     *,
     catalog: bool,
     catalog_search: str | None,
+    history: bool,
+    history_search: str | None,
     config_mode: str | None,
     spec: bool,
     info: bool,
     skill: bool,
     serve: str | None = None,
     session_reset: bool = False,
+    session_status: bool = False,
 ) -> str | None:
     """The one mode this invocation chose, or exit having named the two it did.
 
@@ -1173,12 +991,15 @@ def _one_mode(
     asked = (
         ("--catalog", catalog),
         ("--catalog-search", catalog_search is not None),
+        ("--history", history),
+        ("--history-search", history_search is not None),
         (f"--config {config_mode}", config_mode is not None),
         ("--spec", spec),
         ("--info", info),
         ("--skill", skill),
         (f"--serve {serve}", serve is not None),
         ("--session-reset", session_reset),
+        ("--session-status", session_status),
     )
     chosen = [name for name, was_asked in asked if was_asked]
     if len(chosen) > 1:
@@ -1220,14 +1041,28 @@ def _connect(
     conn_str: Sequence[str],
     read_only: bool,
     values: Mapping[str, Any],
-) -> "HarlequinConnection":
-    """The connection this invocation runs on, or exit having said why not."""
-    return _connected(
-        ctx,
-        _adapter_instance(
-            ctx, adapter=adapter, conn_str=conn_str, read_only=read_only, values=values
-        ),
+    tunnel: "SshTunnel | None" = None,
+) -> tuple["HarlequinConnection", str]:
+    """The connection this invocation runs on and the id it is logged under.
+
+    Exits having said why not, if there is none.
+    """
+    adapter_instance = _adapter_instance(
+        ctx, adapter=adapter, conn_str=conn_str, read_only=read_only, values=values
     )
+    keyed = _keyed_connection(adapter_instance, conn_str, values, tunnel=tunnel)
+    connection = _connected(ctx, adapter_instance)
+    # closed with the run, ahead of the tunnel it may run over, rather than by
+    # the interpreter at shutdown, where a driver's pool can no longer join its
+    # threads
+    ctx.call_on_close(partial(_close_quietly, connection))
+    return connection, keyed
+
+
+def _close_quietly(connection: "HarlequinConnection") -> None:
+    """Close a connection without letting the adapter change how the run ends."""
+    with contextlib.suppress(Exception):  # adapters are third-party code
+        connection.close()
 
 
 def _adapter_instance(
@@ -1244,6 +1079,29 @@ def _adapter_instance(
     except HarlequinConfigError as e:
         diagnostics.report_error(e)
         ctx.exit(ExitCode.USAGE)
+
+
+def _keyed_connection(
+    adapter_instance: "HarlequinAdapter",
+    conn_str: Sequence[str],
+    values: Mapping[str, Any],
+    *,
+    tunnel: "SshTunnel | None",
+) -> str:
+    """The id one database is logged under.
+
+    Derived here rather than beside each caller because the adapter instance it
+    reads does not outlive the function that built it, and because both
+    commands -- and a session's server -- have to key one database the same way.
+    """
+    from harlequin.query_log import connection_id
+
+    return connection_id(
+        adapter_instance.connection_id,
+        conn_str,
+        values,
+        through=tunnel.cache_material() if tunnel is not None else (),
+    )
 
 
 def _connected(
@@ -1264,14 +1122,25 @@ def _connection_for(
     conn_str: Sequence[str],
     read_only: bool,
     values: Mapping[str, Any],
-) -> "HarlequinConnection":
-    """The session's connection when there is a session, and a new one otherwise."""
+    tunnel: "SshTunnel | None" = None,
+) -> tuple["HarlequinConnection", str]:
+    """The session's connection when there is a session, and a new one otherwise.
+
+    Either way it comes back with the id it is logged under: the session
+    derived its own when it connected, from the options a served request is
+    refused, so a warm run and a cold one key one database alike.
+    """
     if served is None:
         return _connect(
-            ctx, adapter=adapter, conn_str=conn_str, read_only=read_only, values=values
+            ctx,
+            adapter=adapter,
+            conn_str=conn_str,
+            read_only=read_only,
+            values=values,
+            tunnel=tunnel,
         )
     try:
-        return served.connection()
+        return served.connection(), served.connection_id
     except HarlequinConnectionError as e:
         diagnostics.report_error(e)
         ctx.exit(ExitCode.CONNECTION)
@@ -1285,12 +1154,15 @@ def _serve(
     conn_str: Sequence[str],
     read_only: bool,
     values: Mapping[str, Any],
+    identity: Mapping[str, Any],
+    options: "Sequence[AbstractOption] | None",
+    ssh: str | None,
     queue_timeout: float | None,
+    idle_timeout: float | None,
+    max_lifetime: float | None,
+    implements_cancel: bool,
 ) -> ExitCode:
-    """Connect, and answer for the session called `name` until stopped.
-
-    The server reconnects for `--session-reset`, so it is handed the adapter.
-    """
+    """Connect, and serve the session called `name` until the server stops."""
     # here rather than at module scope: sockets and threads are the one
     # invocation in many that serves, and every other one would pay for them
     from harlequin.hsql.server import Server
@@ -1298,21 +1170,31 @@ def _serve(
     adapter_instance = _adapter_instance(
         ctx, adapter=adapter, conn_str=conn_str, read_only=read_only, values=values
     )
+    # once, here: a served request is refused every option this is derived
+    # from, so the answer cannot change between requests
+    keyed = _keyed_connection(adapter_instance, conn_str, values, tunnel=None)
     connection = _connected(ctx, adapter_instance)
     return Server(
         name,
         adapter=adapter,
         connection=connection,
+        connection_id=keyed,
         reconnect=adapter_instance.connect,
+        identity=identity,
+        options=options,
+        ssh=ssh,
         queue_timeout=queue_timeout,
+        idle_timeout=idle_timeout,
+        max_lifetime=max_lifetime,
+        implements_cancel=implements_cancel,
     ).serve()
 
 
 def _reset_session(ctx: click.Context, served: "Served") -> ExitCode:
-    """Answer `--session-reset` and return its code, or exit having said why not.
+    """Reconnect the session for `--session-reset`, and return its exit code.
 
-    Exit 3 for a reconnect that failed, since that is what the session now
-    is: one with no connection, which the next request is told about too.
+    A reconnect that fails exits 3, and leaves the session without a
+    connection until a later reset succeeds.
     """
     try:
         served.reset()
@@ -1323,15 +1205,16 @@ def _reset_session(ctx: click.Context, served: "Served") -> ExitCode:
     return ExitCode.OK
 
 
-def _is_connection_option(name: str) -> bool:
-    """Whether an option is answered when a connection is opened.
+def connection_option_names(
+    options: "Sequence[AbstractOption] | None",
+) -> frozenset[str]:
+    """The keys that describe a connection: hsql's own, plus one adapter's.
 
-    Every option is in exactly one group, and the command declares no
-    adapter's options itself, so one it does not know is an adapter's -- and
-    an adapter's options are all connection-time.
+    A positive test, so only a key one of the two declares is compared
+    against a session.
     """
-    return name in CONNECTION_OPTIONS or name not in (
-        PER_REQUEST_OPTIONS | SERVER_OPTIONS | ROLE_OPTIONS | CONFIG_OPTIONS
+    return CONNECTION_OPTIONS | frozenset(
+        sluggify_option_name(option.name) for option in options or []
     )
 
 
@@ -1348,11 +1231,9 @@ def _spelling(ctx: click.Context, name: str) -> str:
 def _refuse_per_request_options(
     ctx: click.Context, *, name: str, typed: set[str]
 ) -> None:
-    """Exit with an error if `--serve` was given an option a request answers.
+    """Refuse a `--serve` invocation that carries a per-request option.
 
-    Every flag a server would need for a query is one it cannot answer once
-    for every invocation to come, so the refusal names the invocation the
-    option belongs on rather than only the one it does not.
+    The message names the invocation the option belongs on.
     """
     for key in sorted(typed):
         if key in PER_REQUEST_OPTIONS:
@@ -1366,11 +1247,60 @@ def _refuse_per_request_options(
             ctx.exit(ExitCode.USAGE)
 
 
-def _refuse_unservable_name(ctx: click.Context, name: str) -> None:
-    """Exit with an error if no client could ever reach a session so named.
+def _warn_about_a_secret_on_this_command_line(
+    ctx: click.Context,
+    name: str,
+    *,
+    values: Mapping[str, Any],
+    typed: set[str],
+    options: "Sequence[AbstractOption] | None",
+) -> None:
+    """Warn that this `--serve` typed a credential the process table will hold.
 
-    Asked of the name before a connection is paid for, and asked with the
-    client's own check, so the two halves cannot disagree about a name.
+    Only what the caller typed, since a profile is the remedy it points at.
+    What counts as a secret is the adapter's declaration and
+    `harlequin.redact`'s reading of a DSN, which is what masks a status
+    document too.
+    """
+    from harlequin.redact import redact_conn_str, redact_profile
+
+    named: list[str] = []
+    for key in sorted(typed):
+        if key not in values:
+            continue
+        value = values[key]
+        if key == "conn_str":
+            # positional, and so declared by no option: it carries a secret
+            # when one is written inside it, which is what this answers
+            items = list(value) if isinstance(value, (list, tuple)) else [value]
+            carries = redact_conn_str(items) != items
+        else:
+            carries = redact_profile({key: value}, options)[key] != value
+        if carries:
+            named.append(_spelling(ctx, key))
+    if named:
+        diagnostics.report_secret_on_a_server_command_line(named, name=name)
+
+
+def _refuse_server_options(ctx: click.Context, *, typed: set[str]) -> None:
+    """Refuse a cold invocation that carries a server-lifetime option.
+
+    The other half of `--serve` refusing the per-request group: an option only
+    a server has is one a caller who typed it here meant for a session, and
+    silently ignoring it would leave them believing they had set it.
+    """
+    for key in sorted(typed & SERVER_OPTIONS):
+        diagnostics.error(
+            f"{_spelling(ctx, key)} is a --serve option: it bounds "
+            f"{SERVER_OPTION_BOUNDS[key]}."
+        )
+        ctx.exit(ExitCode.USAGE)
+
+
+def _refuse_unservable_name(ctx: click.Context, name: str) -> None:
+    """Refuse a session name no client could reach, before connecting.
+
+    Uses the client's own check, so both halves read a name the same way.
     """
     from harlequin.hsql.client import cannot_be_served
     from harlequin.hsql.session import Session
@@ -1382,6 +1312,36 @@ def _refuse_unservable_name(ctx: click.Context, name: str) -> None:
         ctx.exit(code)
 
 
+def connection_options_in(
+    values: Mapping[str, Any], connection_keys: "frozenset[str]"
+) -> dict[str, Any]:
+    """The connection options in `values`, normalized for comparison.
+
+    `--serve` records this; a served request builds it from its own values,
+    and the two are compared key by key. It holds the keys a profile or a
+    command line named. A key named by neither takes its value from the
+    adapter's own default, which core cannot enumerate.
+    """
+    return {
+        key: _comparable(key, value)
+        for key, value in values.items()
+        if key in connection_keys
+    }
+
+
+def _comparable(key: str, value: Any) -> Any:
+    """One connection option's value, in the shape both sides spell it.
+
+    A profile writes `conn_str` as a string or a list where a command line
+    produces a tuple, and the callback folds all three to a tuple before it
+    connects. A repeatable adapter option is a list from one and a tuple from
+    the other.
+    """
+    if key == "conn_str":
+        return tuple(value) if isinstance(value, (list, tuple)) else (value,)
+    return tuple(value) if isinstance(value, list) else value
+
+
 def _refuse_the_sessions_options(
     ctx: click.Context,
     served: "Served",
@@ -1390,67 +1350,128 @@ def _refuse_the_sessions_options(
     connects: bool,
     profile: str | None,
     profile_config: Mapping[str, Any],
+    values: Mapping[str, Any],
+    options: "Sequence[AbstractOption] | None",
 ) -> None:
-    """Exit with an error if a served request asked for what the session owns.
+    """Refuse a served request that carries options the session already fixed.
 
-    A connection option describes a connection the session already opened,
-    and a server-lifetime option describes a server that is up. A typed `-P`
-    is judged by the keys its profile holds rather than by being one: a
-    profile of per-request keys applies, and one that names a database is
-    refused under the key that names it.
+    A server-lifetime option is refused outright. A connection option is
+    compared against the session's identity: equal values are served,
+    differing ones exit 2.
 
-    Only a *typed* profile, because that is the caller asserting this profile
-    for this invocation -- the rule `merge_profile_with_cli()` reads a command
-    line by. One discovered in the caller's directory says nothing about the
-    session, so its connection-time keys are moot rather than wrong.
+    A typed `-P` is judged by the keys its profile holds, so a profile of
+    per-request keys applies. Only a typed one: a profile discovered in the
+    caller's directory describes that directory, not this session.
     """
-    for key in sorted(typed):
-        spelling = _spelling(ctx, key)
-        if key in SERVER_OPTIONS:
-            diagnostics.error(
-                f"{spelling} is a --serve option, and the session named "
-                f"{served.name!r} already has one."
-            )
-            ctx.exit(ExitCode.USAGE)
-        if connects and _is_connection_option(key):
-            diagnostics.error(
-                f"{spelling} is a connection option, and the session named "
-                f"{served.name!r} connected when it started. Drop it, or start "
-                f"a session with it: '{PROGRAM} --serve NAME {spelling} ...'."
-            )
-            ctx.exit(ExitCode.USAGE)
-    if profile is None or "profile" not in typed:
+    from_profile = (
+        set(profile_config) if profile is not None and "profile" in typed else set()
+    )
+    for key in sorted(typed & SERVER_OPTIONS):
+        diagnostics.error(
+            f"{_spelling(ctx, key)} is a --serve option, and the session named "
+            f"{served.name!r} already has one."
+        )
+        ctx.exit(ExitCode.USAGE)
+    for key in sorted(from_profile & SERVER_OPTIONS):
+        diagnostics.error(
+            f"the profile {profile!r} sets {key}, which is a --serve option, and "
+            f"the session named {served.name!r} already has one. Use a profile of "
+            f"per-request options here, or start a session with this one: "
+            f"'{PROGRAM} --serve NAME -P {profile}'."
+        )
+        ctx.exit(ExitCode.USAGE)
+    if not connects:
+        # a mode that reads no database is not the session's business: it runs
+        # where the caller is, with the options the caller typed
         return
-    for key in sorted(profile_config):
-        if key in SERVER_OPTIONS or (connects and _is_connection_option(key)):
-            diagnostics.error(
-                f"the profile {profile!r} sets {key}, which the session named "
-                f"{served.name!r} answered when it started. Use a profile of "
-                f"per-request options here, or start a session with this one: "
-                f"'{PROGRAM} --serve NAME -P {profile}'."
-            )
-            ctx.exit(ExitCode.USAGE)
+    # normalized the same way on both sides, so the values the message prints
+    # cannot disagree with the comparison that produced it
+    connection_keys = connection_option_names(options)
+    requested = connection_options_in(values, connection_keys)
+    typed_keys = typed & connection_keys
+    profile_keys = (from_profile & connection_keys) - typed_keys
+    identity = served.identity
+    for key in sorted(typed_keys | profile_keys):
+        if key in identity and requested.get(key) == identity[key]:
+            continue
+        _refuse_a_differing_option(
+            ctx,
+            served,
+            key=key,
+            requested=requested.get(key),
+            has=identity.get(key),
+            known=key in identity,
+            profile=None if key in typed_keys else profile,
+            options=options,
+        )
+
+
+def _shown(value: Any) -> Any:
+    """One option's value as an error message prints it. A `Path` prints as
+    its path."""
+    return str(value) if isinstance(value, Path) else value
+
+
+def _refuse_a_differing_option(
+    ctx: click.Context,
+    served: "Served",
+    *,
+    key: str,
+    requested: Any,
+    has: Any,
+    known: bool,
+    profile: str | None,
+    options: "Sequence[AbstractOption] | None",
+) -> None:
+    """Exit 2, naming the connection option that differs and both values.
+
+    Values are masked by `harlequin.redact` before they print.
+    """
+    spelling = _spelling(ctx, key)
+    start_over = (
+        f"Drop it here, or start a session with it: "
+        f"'{PROGRAM} --serve NAME {spelling} ...'."
+        if profile is None
+        else (
+            f"Use a profile of per-request options here, or start a session "
+            f"with this one: '{PROGRAM} --serve NAME -P {profile}'."
+        )
+    )
+    names_it = (
+        spelling if profile is None else f"the profile {profile!r} sets {key}, which"
+    )
+    if not known:
+        diagnostics.error(
+            f"{names_it} is a connection option. The session named "
+            f"{served.name!r} was started without it, and its connection is "
+            f"fixed. {start_over}"
+        )
+        ctx.exit(ExitCode.USAGE)
+    mine = _shown(redact_profile({key: requested}, options)[key])
+    theirs = _shown(redact_profile({key: has}, options)[key])
+    diagnostics.error(
+        f"{names_it} is {mine!r}. The session named {served.name!r} was "
+        f"started with {theirs!r}, and its connection is fixed. {start_over}"
+    )
+    ctx.exit(ExitCode.USAGE)
 
 
 def _refuse_session_keys_from_a_profile(
     ctx: click.Context, values: Mapping[str, Any]
 ) -> None:
-    """Exit with an error if a config file said which process runs this.
-
-    Only a profile can have put one of these in the merged values: the two
-    flags are named parameters of the callback, so a typed one never reaches
-    the merge.
-    """
+    """Refuse a config file that sets which process runs an invocation."""
     for key in CLI_ONLY_SESSION_KEYS:
         if key in values:
+            spelling = f"--{key.replace('_', '-')}"
             remedy = (
-                f"Pass --{key}, or set HSQL_SESSION"
+                f"Pass {spelling}, or set HSQL_SESSION"
                 if key == "session"
-                else f"Pass --{key}"
+                else f"Pass {spelling}"
             )
             diagnostics.error(
-                f"{key} says which process runs an invocation, so it is read "
-                f"from the command line and not from a config file. {remedy}."
+                f"{key} decides which process runs an invocation, so it is "
+                f"read from the command line and not from a config file. "
+                f"{remedy}."
             )
             ctx.exit(ExitCode.USAGE)
 
@@ -1573,6 +1594,18 @@ def _timeout_seconds(
         ctx.exit(ExitCode.USAGE)
 
 
+def _server_seconds(ctx: click.Context, raw: Any, *, key: str) -> float | None:
+    """How long a session may idle or live, or None where the clock is off.
+
+    `0` is an off switch these two carry and `--timeout` does not: a run has
+    no deadline until a caller sets one, so there is nothing for zero to turn
+    off there.
+    """
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw == 0:
+        return None
+    return _timeout_seconds(ctx, raw, key=key)
+
+
 def _deadline(
     seconds: float | None, *, abandon: Callable[[], None] | None = None
 ) -> "Deadline | None":
@@ -1607,6 +1640,57 @@ def _under_deadline(
     except TimedOut:
         diagnostics.report_timeout(deadline.seconds)
         ctx.exit(ExitCode.TIMEOUT)
+
+
+def _report_history(
+    ctx: click.Context,
+    *,
+    connection: str | None,
+    search: str | None,
+    limit: int | None,
+    destination: _Destination,
+    format_name: str,
+    display_rows: Any,
+    **output_options: Any,
+) -> ExitCode:
+    """Write the query log and return its code, or exit saying why not."""
+    # here rather than at module scope, for the reason each mode lives in its
+    # own module: this one reaches the store and the row machinery. sqlite3 is
+    # stdlib and cheap to import, and still 4ms on a run that reads no store.
+    import sqlite3
+
+    from harlequin.hsql.modes import history as history_mode
+
+    try:
+        display_limit = _display_limit(display_rows, format_name)
+    except HarlequinConfigError as e:
+        diagnostics.report_error(e)
+        ctx.exit(ExitCode.USAGE)
+    layout_options, file_options = _output_options(
+        format_name=format_name, display_limit=display_limit, **output_options
+    )
+
+    try:
+        with _sink(destination, filename=f"history{output.suffix(format_name)}") as out:
+            result = history_mode.report(
+                out,
+                connection=connection,
+                search=search,
+                limit=limit,
+                format_name=format_name,
+                layout_options=layout_options,
+                file_options=file_options,
+            )
+            out.flush()
+    except OSError as e:
+        # a `-o PATH` it could not write, which is the caller's to fix
+        diagnostics.report_error(e)
+        ctx.exit(ExitCode.USAGE)
+    except sqlite3.Error as e:
+        diagnostics.error(f"could not read the query history: {e}")
+        ctx.exit(ExitCode.USAGE)
+    _report_hidden_rows(result, layout_options)
+    return ExitCode.OK
 
 
 def _report_catalog(
@@ -2042,25 +2126,80 @@ class _Run:
     timed_out: float | None = None
     """The deadline, in seconds, if it ran out on this run."""
 
+    served: "Served | None" = None
+    """The session answering this invocation, whose cancel the run reads
+    between results the way it reads the clock."""
+
     started: float = field(default_factory=time.monotonic)
+
+    log: "QueryLog | None" = None
+    """Where each statement is recorded, or None for a run that records none."""
+
+    rows_written: dict[int, int | None] = field(default_factory=dict)
+    """The query log's row for each statement, by its index in the script."""
 
     @property
     def elapsed_ms(self) -> int:
         return round((time.monotonic() - self.started) * 1000)
 
+    def record(
+        self,
+        statement: Statement,
+        *,
+        status: Status = "ok",
+        error: BaseException | None = None,
+    ) -> None:
+        """Log one statement, as the database is asked to run it.
+
+        `record_result()` completes the row once its result is known.
+        """
+        if self.log is None:
+            return
+        self.rows_written[statement.index] = self.log.write(
+            statement.sql, status=status, error=_message_for(error)
+        )
+
+    def record_result(
+        self,
+        statement: Statement,
+        *,
+        status: Status = "ok",
+        result: "ResultSet | None" = None,
+        error: BaseException | None = None,
+    ) -> None:
+        """Complete one statement's row, now that its result is known."""
+        if self.log is None:
+            return
+        self.log.update(
+            self.rows_written.get(statement.index),
+            status=status,
+            rows=None if result is None else result.fetched_row_count,
+            truncated=None if result is None else result.truncated,
+            elapsed_ms=None if result is None else result.elapsed * 1000,
+            error=_message_for(error),
+        )
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the caller interrupted a served run."""
+        return self.served is not None and self.served.cancelled
+
     @property
     def stopped(self) -> bool:
-        """Whether the clock has run out, so nothing more is run or written.
+        """Whether the run is over before its work was, so nothing more is
+        run or written -- the clock ran out, or the caller gave up.
 
         A cancelled query comes back empty and error-free, so a run that kept
         going would print the empty result the cancel produced as if the
         database had returned it.
         """
-        return self.deadline is not None and self.deadline.expired
+        if self.deadline is not None and self.deadline.expired:
+            return True
+        return self.cancelled
 
     @property
     def status(self) -> str:
-        if self.failure is not None or self.timed_out is not None:
+        if self.failure is not None or self.timed_out is not None or self.cancelled:
             return "error"
         return "ok"
 
@@ -2069,12 +2208,16 @@ class _Run:
         """What went wrong, for `--stats`."""
         if self.timed_out is not None:
             return diagnostics.timeout_message(self.timed_out)
+        if self.cancelled:
+            return "cancelled"
         return _message_for(self.failure)
 
     @property
     def exit_code(self) -> ExitCode:
         if self.timed_out is not None:
             return ExitCode.TIMEOUT
+        if self.cancelled:
+            return ExitCode.INTERRUPT
         if self.failure is None:
             return ExitCode.OK
         return diagnostics.exit_code_for(self.failure)
@@ -2097,18 +2240,39 @@ def _execute_all(
     from harlequin.query import execute
 
     executed: list[ExecutedStatement] = []
-    for item in execute(connection, statements, limit=limit, on_error=on_error):
+    if run.stopped:
+        # already over before the first statement: a cancel that arrived
+        # before this request took the connection could not interrupt a query,
+        # so the one thing that stops it is not submitting one -- and so there
+        # is no statement to record
+        return executed
+
+    def recorded() -> Iterator[Statement]:
+        """Each statement, logged before the database is asked to run it.
+
+        `execute()` consumes this one at a time, which is what leaves a row for
+        an eager adapter cancelled inside `execute()` -- or for a process
+        killed while one is running.
+        """
+        for statement in statements:
+            run.record(statement)
+            yield statement
+
+    for item in execute(connection, recorded(), limit=limit, on_error=on_error):
         if run.stopped:
             # not consuming the rest is what stops the script: a statement
             # submitted after the cancel would run past the deadline, and the
             # error the cancel itself raised is not one to report.
+            run.record_result(item.statement, status="canceled")
             break
         run.statements += 1
         if item.error is not None:
             run.failure = item.error
+            run.record_result(item.statement, status="error", error=item.error)
             diagnostics.report_error(item.error)
         elif item.has_result_set:
             executed.append(item)
+        # DDL/DML has no cursor and no error, so its row is already complete
     return executed
 
 
@@ -2195,18 +2359,26 @@ def _fetched(
     """Each selected result set, fetched, with its position among them."""
     from harlequin.query import fetch
 
+    def canceled_from(position: int) -> None:
+        """Mark this statement and every one after it, none of which is fetched."""
+        for unfetched in selected[position - 1 :]:
+            run.record_result(unfetched.statement, status="canceled")
+
     for position, item in enumerate(selected, start=1):
         if run.stopped:
-            # the clock ran out between statements
+            # the clock ran out, or the caller did, between statements
+            canceled_from(position)
             return
         try:
             result = fetch(item, limit=limit)
         except Exception as e:  # noqa: BLE001 -- adapters are third-party code
             if run.stopped:
                 # whatever the cancel raised on the way out is not this run's
-                # error to report; the deadline is
+                # error to report; what stopped it is
+                canceled_from(position)
                 return
             run.failure = e
+            run.record_result(item.statement, status="error", error=e)
             diagnostics.report_error(e)
             if on_error == "stop":
                 return
@@ -2214,7 +2386,9 @@ def _fetched(
         if run.stopped:
             # the cancel landed inside that fetch, so the rows it returned are
             # the ones it had rather than the ones the query has
+            canceled_from(position)
             return
+        run.record_result(item.statement, result=result)
         yield position, result
 
 
@@ -2522,6 +2696,15 @@ def _epilog(installed: Sequence[str], adapter: str | None) -> str:
             f"  {PROGRAM} --catalog --path db.schema    one level below that\n"
             f"  {PROGRAM} --catalog --path db.sch.tbl   a relation's columns\n"
             f"  {PROGRAM} --catalog-search orders       anything in it named that"
+        ),
+        (
+            "History:\n"
+            f"  {PROGRAM} --history                     the queries this "
+            "machine ran\n"
+            f"  {PROGRAM} -P prod --history             one database's, "
+            "newest first\n"
+            f"  {PROGRAM} --history-search line_items   every one that "
+            "mentions it"
         ),
         (
             "Sessions (not on native Windows):\n"

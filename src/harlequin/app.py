@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -14,6 +15,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     Optional,
     Sequence,
     Type,
@@ -21,7 +23,7 @@ from typing import (
 )
 
 from textual import on, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
 from textual.containers import Horizontal, Vertical
 from textual.css.query import DOMQuery, NoMatches
 from textual.dom import DOMNode
@@ -65,13 +67,23 @@ from harlequin.components import (
     ExportScreen,
     HelpScreen,
     HistoryScreen,
+    KeysPanel,
     ResultsViewer,
     RunQueryBar,
     VimStatusBar,
     export_callback,
 )
+from harlequin.components.catalog_source_screen import (
+    FilesSourceScreen,
+    S3SourceScreen,
+)
 from harlequin.components.confirm_modal import ConfirmModal
-from harlequin.components.data_catalog import ContextMenu
+from harlequin.components.data_catalog import (
+    ContextMenu,
+    S3Tree,
+    boto3_is_installed,
+    missing_boto3_error,
+)
 from harlequin.components.data_catalog.tree import HarlequinTree
 from harlequin.components.debug_info import AdapterDebugInfo, HarlequinDebugInfo
 from harlequin.config import (
@@ -98,12 +110,19 @@ from harlequin.exception import (
     pretty_error_message,
     pretty_print_error,
 )
-from harlequin.history import History
+from harlequin.history import History, migrate_pickled_history
 from harlequin.messages import NewCatalog, NewCatalogItems, WidgetMounted
+from harlequin.palette import PALETTE_COMMANDS
 from harlequin.plugins import load_keymap_plugins
 from harlequin.query import ExecutedStatement, ResultSet, RowLimit, execute, fetch
+from harlequin.query_log import UI_BUSY_TIMEOUT_MS, QueryLog
 from harlequin.statements import Statement
 from harlequin.transaction_mode import HarlequinTransactionMode
+from harlequin.windows_timezone import (
+    TZ_DATA_DOCS_URL,
+    download_tzdata,
+    locate_tzdata,
+)
 
 if TYPE_CHECKING:
     from textual.await_complete import AwaitComplete
@@ -113,6 +132,14 @@ if TYPE_CHECKING:
 
 
 class CatalogCacheLoaded(Message):
+    def __init__(self, cache: CatalogCache) -> None:
+        super().__init__()
+        self.cache = cache
+
+
+class S3CacheLoaded(Message):
+    """The cache, read again after the S3 tab changed location."""
+
     def __init__(self, cache: CatalogCache) -> None:
         super().__init__()
         self.cache = cache
@@ -180,6 +207,16 @@ class ResultsFetched(Message):
         self.elapsed = elapsed
 
 
+class QueryHistoryLoaded(Message):
+    """The store's rows for this connection, read on a worker."""
+
+    def __init__(self, history: History, warning: str | None = None) -> None:
+        super().__init__()
+        self.history = history
+        self.warning = warning
+        """What went wrong on the way to these rows, if anything did."""
+
+
 class TunnelClosed(Message):
     """The SSH tunnel's child exited on its own, and took the forward with it."""
 
@@ -221,6 +258,10 @@ class CompletersReady(Message):
         self.member_completer = member_completer
 
 
+class TzDataDownloadStarted(Message):
+    """This machine has no timezone database, so the worker is fetching one."""
+
+
 def _adapter_distribution(adapter_name: str | None) -> str | None:
     """The distribution an adapter came from, and its version.
 
@@ -239,10 +280,15 @@ def _adapter_distribution(adapter_name: str | None) -> str | None:
     return f"{distribution} {adapter_versions().get(adapter_name)}"
 
 
+TZDATA_WAIT_SECONDS = 30.0
+"""How long a fetch waits for the timezone database, matching the download's
+own budget in `harlequin.windows_timezone`."""
+
+
 _PARTIAL_FAILURE_WORKER_NOTIFICATIONS: dict[str, str] = {
-    "_load_catalog_cache": (
-        "Harlequin could not load its cache; your query history may be missing."
-    ),
+    "_load_catalog_cache": "Harlequin could not load its cache.",
+    "_swap_s3_cache": "Harlequin could not update its S3 cache.",
+    "_load_query_history": "Harlequin could not read your query history.",
     "_extend_and_merge_completers": "Harlequin could not update completions.",
     "_build_completers": "Harlequin could not build completions.",
 }
@@ -257,6 +303,8 @@ class Harlequin(AppBase):
     """
 
     CSS_PATH = ["global.tcss", "app.tcss"]
+    # the palette's key comes from the keymaps, like every other action's
+    ENABLE_COMMAND_PALETTE = False
 
     full_screen: reactive[bool] = reactive(False)
     sidebar_hidden: reactive[bool] = reactive(False)
@@ -270,6 +318,7 @@ class Harlequin(AppBase):
         keymap_names: Sequence[str] | None = None,
         user_defined_keymaps: Sequence[HarlequinKeyMap] | None = None,
         connection_hash: str | None = None,
+        record_history: bool = True,
         theme: str = "harlequin",
         show_files: Path | None = None,
         show_s3: str | None = None,
@@ -277,6 +326,7 @@ class Harlequin(AppBase):
         viewer_max_rows: int | str | None = 100_000,
         query_limit: int | str | None = None,
         ssh_tunnel: SshTunnel | None = None,
+        no_download_tzdata: bool = False,
         driver_class: Union[Type[Driver], None] = None,
         css_path: Union[CSSPathType, None] = None,
         watch_css: bool = False,
@@ -288,17 +338,38 @@ class Harlequin(AppBase):
             css_path=css_path,
             watch_css=watch_css,
         )
+        # ENABLE_COMMAND_PALETTE only stops Textual binding a key to the palette
+        self.use_command_palette = True
         self.adapter = adapter
         self.adapter_name = adapter_name
         self.profile_name = profile_name
         self.connection_hash = connection_hash
-        self.history: History | None = None
+        # holding one costs nothing: the first query is what opens the store
+        self.query_log = QueryLog(
+            program="harlequin",
+            connection=connection_hash,
+            profile=profile_name,
+            adapter=adapter_name,
+            enabled=record_history,
+            busy_timeout_ms=UI_BUSY_TIMEOUT_MS,
+        )
+        self._reported_query_log_failure = False
+        self.logged_rows: dict[str, int | None] = {}
+        """The query log's row for each executed cursor, by the id it is keyed by."""
         self.show_files = show_files
         self.show_s3 = show_s3 or None
         self.code_editor = code_editor
         # already started, by the command that built this app: `ssh` prompts for
         # a passphrase on the terminal Textual is about to take.
         self.ssh_tunnel = ssh_tunnel
+        self._tzdata_ready = threading.Event()
+        """Set once Arrow has a timezone database, or is not getting one."""
+        self._tzdata_stop = threading.Event()
+        """Set on quit, to abandon a download rather than wait it out."""
+        # only Windows ships without a database Arrow can read, and
+        # --no-download-tzdata is how a session opts out of looking for one.
+        if sys.platform != "win32" or no_download_tzdata:
+            self._tzdata_ready.set()
         # kept as text: it is what the Data Exporter's path input starts with
         self.export_path = str(export_path) if export_path is not None else None
         # None is no cap: the viewer holds every row that was fetched. So are 0
@@ -341,6 +412,8 @@ class Harlequin(AppBase):
         self._last_checkpointed_cache: Cache | None = None
         """What the recovery file holds, so an idle session stops rewriting it."""
         self.connection: HarlequinConnection | None = None
+        self.transaction_mode: HarlequinTransactionMode | None = None
+        """The connection's transaction mode, as the Run Query Bar shows it."""
         self._recovery_lock = threading.Lock()
         """Held across reopening the tunnel and the connection through it.
 
@@ -391,7 +464,7 @@ class Harlequin(AppBase):
         self.vim_status_bar = VimStatusBar(id="vim_status_bar", classes="hide")
 
         # lay out the widgets
-        with Horizontal():
+        with Horizontal() as self.main_row:
             yield self.data_catalog
             with Vertical(id="main_panel"):
                 yield editor_placeholder
@@ -413,7 +486,6 @@ class Harlequin(AppBase):
         if self.editor is not None and self.editor._has_focus_within:
             self.editor.pause_blink(visible=True)
 
-        ## TODO: PREVENT DUPLICATE SCREENS HERE.
         return super().push_screen(  # type: ignore[no-any-return,call-overload]
             screen,
             callback=callback,
@@ -430,18 +502,18 @@ class Harlequin(AppBase):
             self.editor.restart_blink()
         return new_screen
 
-    def append_to_history(
-        self, query_text: str, result_row_count: int, elapsed: float
-    ) -> None:
-        if self.history is None:
-            self.history = History.blank()
-        self.history.append(
-            query_text=query_text, result_row_count=result_row_count, elapsed=elapsed
-        )
+    def _report_query_log_failure(self) -> None:
+        """Say once that queries are no longer being recorded.
+
+        On the message-handling thread, because the workers that write the rows
+        may not touch the UI.
+        """
+        if self.query_log.failure is None or self._reported_query_log_failure:
+            return
+        self._reported_query_log_failure = True
+        self.notify(self.query_log.failure, title="Query History", severity="warning")
 
     async def on_mount(self) -> None:
-        self.run_query_bar.apply_configured_limit()
-
         if self.ssh_tunnel is not None:
             # which database this session is actually looking at
             warnings = self.ssh_tunnel.warnings()
@@ -454,6 +526,9 @@ class Harlequin(AppBase):
                 markup=False,
             )
             self.ssh_tunnel.watch(self._post_tunnel_closed)
+
+        if not self._tzdata_ready.is_set():
+            self._ensure_tzdata()
 
         self._connect()
         self._load_catalog_cache()
@@ -506,9 +581,10 @@ class Harlequin(AppBase):
             self.post_message(NewCatalog(catalog=cached_db))
         if self.show_s3 is not None:
             self.data_catalog.load_s3_tree_from_cache(message.cache)
-        if self.connection_hash:
-            history = message.cache.get_history(self.connection_hash)
-            self.history = history if history is not None else History.blank()
+
+    @on(S3CacheLoaded)
+    def build_s3_tree_from_cache(self, message: S3CacheLoaded) -> None:
+        self.data_catalog.load_s3_tree_from_cache(message.cache)
 
     @on(CodeEditor.Submitted)
     def submit_query_from_editor(self, message: CodeEditor.Submitted) -> None:
@@ -610,6 +686,17 @@ class Harlequin(AppBase):
 
         self.push_screen(
             ConfirmModal(prompt=message.instructions), callback=screen_callback
+        )
+
+    @on(TzDataDownloadStarted)
+    def notify_tzdata_download(self, message: TzDataDownloadStarted) -> None:
+        self.notify(
+            "Harlequin is downloading a timezone database, which it needs for "
+            "timestamptz values. It will only do this once, and query results "
+            f"wait until it finishes.\n{TZ_DATA_DOCS_URL}",
+            title="Harlequin Timezone Support",
+            severity="warning",
+            markup=False,
         )
 
     @on(HarlequinDriver.Notify)
@@ -766,6 +853,15 @@ class Harlequin(AppBase):
                 header="Harlequin could not change the transaction mode.",
                 error=worker_error,
             )
+        elif worker_name == "_ensure_tzdata":
+            # a session with no timezone database is usable right up until a
+            # timestamptz reaches the Results Viewer, so this is not a modal
+            self.notify(
+                str(worker_error),
+                title=getattr(worker_error, "title", "Harlequin Timezone Error"),
+                severity="warning",
+                markup=False,
+            )
         elif worker_name in _PARTIAL_FAILURE_WORKER_NOTIFICATIONS:
             self.notify(
                 _PARTIAL_FAILURE_WORKER_NOTIFICATIONS[worker_name],
@@ -790,9 +886,6 @@ class Harlequin(AppBase):
 
     @on(QueryError)
     def handle_query_error(self, message: QueryError) -> None:
-        self.append_to_history(
-            query_text=message.query_text, result_row_count=-1, elapsed=0.0
-        )
         self.run_query_bar.set_responsive()
         self.results_viewer.show_table()
         header = getattr(message.error, "title", message.error.__class__.__name__)
@@ -850,6 +943,9 @@ class Harlequin(AppBase):
 
     @on(QueriesExecuted)
     def fetch_data_or_reset_table(self, message: QueriesExecuted) -> None:
+        # the execute worker has written its rows by now, and only this thread
+        # may say so
+        self._report_query_log_failure()
         if message.cursors:  # select query
             self._fetch_data(message.cursors, message.submitted_at, message.limit)
         else:
@@ -859,10 +955,6 @@ class Harlequin(AppBase):
             n = len(message.ddl_queries)
             # at least one DDL statement
             elapsed = time.monotonic() - message.submitted_at
-            for query_text in message.ddl_queries:
-                self.append_to_history(
-                    query_text=query_text, result_row_count=0, elapsed=elapsed
-                )
             self.notify(
                 f"{n} DDL/DML {'query' if n == 1 else 'queries'} "
                 f"executed successfully in {elapsed:.2f} seconds."
@@ -877,19 +969,10 @@ class Harlequin(AppBase):
 
     @on(ResultsFetched)
     async def load_tables(self, message: ResultsFetched) -> None:
+        self._report_query_log_failure()
         for id_, result in message.results.items():
             await self.results_viewer.push_table(table_id=id_, result=result)
-            self.append_to_history(
-                query_text=result.statement.sql,
-                # the rows the database returned, not the rows the viewer kept
-                result_row_count=result.fetched_row_count,
-                elapsed=message.elapsed,
-            )
         if message.errors:
-            for _, query_text in message.errors:
-                self.append_to_history(
-                    query_text=query_text, result_row_count=-1, elapsed=0.0
-                )
             header = getattr(
                 message.errors[0][0],
                 "title",
@@ -942,6 +1025,10 @@ class Harlequin(AppBase):
                     except HarlequinBindingError as e:
                         pretty_print_error(e)
                         self.exit(return_code=2)
+        # a widget that took focus before its keys were bound, like a Data
+        # Catalog tab added at run time, would otherwise keep a stale footer
+        if message.widget.has_focus_within:
+            message.widget.refresh_bindings()
 
     def watch_full_screen(self, full_screen: bool) -> None:
         full_screen_widgets = [self.editor_collection, self.results_viewer]
@@ -1038,6 +1125,7 @@ class Harlequin(AppBase):
     @on(TransactionModeChanged)
     def update_transaction_button_label(self, message: TransactionModeChanged) -> None:
         message.stop()
+        self.transaction_mode = message.new_mode
         if message.new_mode is not None:
             self.run_query_bar.transaction_button.remove_class("hidden")
             self.run_query_bar.transaction_button.label = (
@@ -1127,6 +1215,52 @@ class Harlequin(AppBase):
     def action_cancel_query(self) -> None:
         self._cancel_query()
 
+    def action_toggle_transaction_mode(self) -> None:
+        self.toggle_transaction_mode()
+
+    def action_commit_transaction(self) -> None:
+        self.commit()
+
+    def action_rollback_transaction(self) -> None:
+        self.rollback()
+
+    def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
+        """The command palette's commands, each with the key it is bound to."""
+        on_main_screen = screen is self.main_row.screen
+        for command in PALETTE_COMMANDS:
+            if not command.over_modals and not on_main_screen:
+                continue
+            if command.is_available is not None and not command.is_available(self):
+                continue
+            action = HARLEQUIN_ACTIONS[command.action]
+            target: App | Widget | None = (
+                self
+                if action.target is None
+                else next(iter(self.query(action.target)), None)
+            )
+            # e.g. the Query Editor while the Results Viewer is full screen
+            if target is None or (isinstance(target, Widget) and target.is_disabled):
+                continue
+            key_display = next(
+                (
+                    self.get_key_display(binding)
+                    for _, binding in target._bindings
+                    if binding.action == action.action
+                ),
+                None,
+            )
+            yield SystemCommand(
+                command.title,
+                f"{command.help} ({key_display})" if key_display else command.help,
+                partial(self.run_action, action.action, target),
+            )
+        # after a beat, so the palette is gone from the screenshot
+        yield SystemCommand(
+            "Screenshot",
+            "Save an SVG screenshot of the current screen",
+            lambda: self.set_timer(0.1, self.deliver_screenshot),
+        )
+
     def action_export(self) -> None:
         show_export_error = partial(
             self._push_error_modal,
@@ -1162,6 +1296,14 @@ class Harlequin(AppBase):
         )
 
     def action_show_query_history(self) -> None:
+        if self.screen.id != "history_screen":
+            self._load_query_history()
+
+    @on(QueryHistoryLoaded)
+    def show_query_history(self, message: QueryHistoryLoaded) -> None:
+        if message.warning is not None:
+            self.notify(message.warning, title="Query History", severity="warning")
+
         async def history_callback(screen_data: str | None) -> None:
             """
             Insert the selected query into a new buffer.
@@ -1170,26 +1312,18 @@ class Harlequin(AppBase):
                 return
             await self.editor_collection.insert_buffer_with_text(query_text=screen_data)
 
-        if self.history is None:
-            # This should only happen immediately after start-up, before the cache is
-            # loaded from disk.
-            self._push_error_modal(
-                title="History Not Yet Loaded",
-                header="Harlequin could not load the Query History.",
-                error=ValueError(
-                    "Your Query History has not yet been loaded. "
-                    "Please wait a moment and try again."
-                ),
-            )
-        elif self.screen.id != "history_screen":
-            self.push_screen(
-                HistoryScreen(
-                    history=self.history,
-                    theme=self.theme,
-                    id="history_screen",
-                ),
-                history_callback,
-            )
+        # a second read can land after the first one opened the screen
+        if self.screen.id == "history_screen":
+            return
+        self.push_screen(
+            HistoryScreen(
+                history=message.history,
+                connection_hash=self.connection_hash,
+                theme=self.theme,
+                id="history_screen",
+            ),
+            history_callback,
+        )
 
     def action_focus_data_catalog(self) -> None:
         if self.sidebar_hidden or self.data_catalog.disabled:
@@ -1239,7 +1373,7 @@ class Harlequin(AppBase):
             self._last_checkpointed_cache = cache
 
     def _save_work_on_crash(self) -> bool:
-        """Save the buffers and the query history a crash would otherwise lose.
+        """Save the buffers a crash would otherwise lose.
 
         The buffers go to a `recovered-` file rather than this session's
         recovery file, so the next start adopts them however old they are. The
@@ -1263,7 +1397,6 @@ class Harlequin(AppBase):
                 connection_hash=self.connection_hash,
                 catalog=None,
                 s3_tree=self.data_catalog.s3_tree,
-                history=self.history,
             )
         except Exception:
             pass
@@ -1303,6 +1436,9 @@ class Harlequin(AppBase):
         return context
 
     async def action_quit(self) -> None:
+        # first, so a download in flight starts unwinding while the caches
+        # below are written rather than after
+        self._tzdata_stop.set()
         write_editor_cache(
             Cache(
                 focus_index=self.editor_collection.active_buffer_index,
@@ -1314,14 +1450,45 @@ class Harlequin(AppBase):
             connection_hash=self.connection_hash,
             catalog=None,  # TODO: cache completions instead.
             s3_tree=self.data_catalog.s3_tree,
-            history=self.history,
         )
+        self.query_log.close()
         if self.connection:
             self.connection.close()
         await super().action_quit()
 
     def action_show_help_screen(self) -> None:
-        self.push_screen(HelpScreen(id="help_screen"))
+        def key_for(action: str) -> str | None:
+            return next(
+                (
+                    self.get_key_display(binding)
+                    for _, binding in self._bindings
+                    if binding.action == action
+                ),
+                None,
+            )
+
+        self.push_screen(
+            HelpScreen(
+                keys_panel_key=key_for("toggle_keys_panel"),
+                command_palette_key=key_for("command_palette"),
+                id="help_screen",
+            )
+        )
+
+    def action_show_help_panel(self) -> None:
+        if self.screen.query(KeysPanel):
+            return
+        # on the main screen, a column beside the other panels, above the footer
+        if self.main_row.screen is self.screen:
+            self.main_row.mount(KeysPanel())
+        else:
+            self.screen.mount(KeysPanel())
+
+    def action_toggle_keys_panel(self) -> None:
+        if self.screen.query(KeysPanel):
+            self.action_hide_help_panel()
+        else:
+            self.action_show_help_panel()
 
     def action_show_debug_info(self) -> None:
         SCREEN_ID = "debug_info_screen"
@@ -1389,6 +1556,54 @@ class Harlequin(AppBase):
         self.data_catalog.update_file_tree()
         self.data_catalog.update_s3_tree()
 
+    def _catalog_source_screen_is_open(self) -> bool:
+        """One location prompt at a time: a priority key still fires over one."""
+        return any(
+            screen.id in ("files_source_screen", "s3_source_screen")
+            for screen in self.screen_stack
+        )
+
+    def action_show_files(self) -> None:
+        if self._catalog_source_screen_is_open():
+            return
+
+        async def show_directory(directory: str | None) -> None:
+            if directory is None:
+                return
+            self.show_files = Path(directory)
+            await self.data_catalog.show_file_tree(self.show_files)
+            self.action_focus_data_catalog()
+
+        self.push_screen(
+            FilesSourceScreen(
+                current_location=(
+                    str(self.show_files) if self.show_files is not None else None
+                ),
+                id="files_source_screen",
+            ),
+            show_directory,
+        )
+
+    def action_show_s3(self) -> None:
+        if self._catalog_source_screen_is_open():
+            return
+        if not boto3_is_installed():
+            self.post_message(missing_boto3_error())
+            return
+
+        async def show_bucket(uri: str | None) -> None:
+            if uri is None:
+                return
+            self.show_s3 = uri
+            replaced_tree = await self.data_catalog.show_s3_tree(uri)
+            self._swap_s3_cache(replaced_tree)
+            self.action_focus_data_catalog()
+
+        self.push_screen(
+            S3SourceScreen(current_location=self.show_s3, id="s3_source_screen"),
+            show_bucket,
+        )
+
     def _sync_run_button_text(self) -> None:
         if self._validate_selection():
             self.run_query_bar.run_button.label = "Run Selection"
@@ -1431,6 +1646,42 @@ class Harlequin(AppBase):
         thread=True,
         exclusive=True,
         exit_on_error=False,
+        group="s3_cache",
+        description="Caching the S3 listing",
+    )
+    def _swap_s3_cache(self, replaced_tree: S3Tree | None) -> None:
+        """Cache the listing the S3 tab replaced, then read the new one's."""
+        update_catalog_cache(connection_hash=None, catalog=None, s3_tree=replaced_tree)
+        cache = get_catalog_cache()
+        if cache is not None:
+            self.post_message(S3CacheLoaded(cache=cache))
+
+    @work(
+        thread=True,
+        exclusive=True,
+        exit_on_error=False,
+        group="history_readers",
+        description="Reading the query history.",
+    )
+    def _load_query_history(self) -> None:
+        warning: str | None = None
+        if self.query_log.enabled:
+            try:
+                migrate_pickled_history(self.connection_hash)
+            except (sqlite3.Error, OSError) as e:
+                # the move is one transaction, so the next read tries again
+                warning = f"Harlequin could not adopt your saved query history: {e}"
+        self.post_message(
+            QueryHistoryLoaded(
+                history=History.recent(connection=self.connection_hash),
+                warning=warning,
+            )
+        )
+
+    @work(
+        thread=True,
+        exclusive=True,
+        exit_on_error=False,
         group="query_runners",
         description="Executing queries.",
     )
@@ -1450,19 +1701,33 @@ class Harlequin(AppBase):
         limit = RowLimit(
             max_rows=message.limit, detect_overflow=message.limit is not None
         )
+        # one row per statement, written as the database is asked to run it,
+        # so a session that dies mid-fetch keeps the query
+        logged: dict[str, int | None] = {}
         for executed in execute(
             connection=connection,
             statements=statements,
             limit=limit,
         ):
             if executed.error is not None:
+                self.query_log.write(
+                    executed.statement.sql,
+                    status="error",
+                    error=str(executed.error),
+                )
                 self.post_message(
                     QueryError(query_text=executed.statement.sql, error=executed.error)
                 )
             elif executed.cursor is not None:
-                cursors[f"t{hash(executed.cursor)}"] = executed
+                id_ = f"t{hash(executed.cursor)}"
+                cursors[id_] = executed
+                # completed by `_fetch_data`, which is where its rows are known
+                logged[id_] = self.query_log.write(executed.statement.sql)
             else:
                 ddl_queries.append(executed.statement.sql)
+                self.query_log.write(executed.statement.sql)
+        # replaced rather than mutated: the handler reads it on another thread
+        self.logged_rows = logged
         self.post_message(
             QueriesExecuted(
                 query_count=len(cursors) + len(ddl_queries),
@@ -1483,6 +1748,13 @@ class Harlequin(AppBase):
     def _cancel_query(self) -> None:
         if self.connection is None or not self.adapter.IMPLEMENTS_CANCEL:
             return
+        # before the cancel, not after: a cancelled cursor comes back empty and
+        # error-free, so the fetch would complete these rows as `ok` in the
+        # window between `cancel()` returning and this running. Taken in one
+        # step, because the fetch worker is popping from the same dict.
+        pending, self.logged_rows = self.logged_rows, {}
+        for row in pending.values():
+            self.query_log.update(row, status="canceled")
         try:
             self.connection.cancel()
         except Exception as e:
@@ -1549,6 +1821,19 @@ class Harlequin(AppBase):
         return self.editor.selected_queries()
 
     def _push_error_modal(self, title: str, header: str, error: BaseException) -> None:
+        error_text = str(error)
+        for screen in self.screen_stack:
+            if (
+                isinstance(screen, ErrorModal)
+                and screen.title == title
+                and screen.header == header
+                and screen.text == error_text
+            ):
+                # one failure reported many times is one modal to dismiss
+                self.log.warning(
+                    "Repeated error modal suppressed", title=title, error=error
+                )
+                return
         self.push_screen(
             ErrorModal(
                 title=title,
@@ -1556,6 +1841,27 @@ class Harlequin(AppBase):
                 error=error,
             ),
         )
+
+    @work(
+        thread=True,
+        exclusive=True,
+        exit_on_error=False,
+        group="tzdata",
+        description="finding a timezone database.",
+    )
+    def _ensure_tzdata(self) -> None:
+        """Point Arrow at a timezone database, downloading one if there is none.
+
+        On a worker because nothing before the first result set needs the
+        answer; `_fetch_data` is what waits for it.
+        """
+        try:
+            if locate_tzdata():
+                return
+            self.post_message(TzDataDownloadStarted())
+            download_tzdata(stop=self._tzdata_stop)
+        finally:
+            self._tzdata_ready.set()
 
     @work(
         thread=True,
@@ -1570,6 +1876,13 @@ class Harlequin(AppBase):
         submitted_at: float,
         limit: RowLimit,
     ) -> None:
+        # Arrow cannot build a timestamptz column without a timezone database,
+        # and on Windows one may still be downloading. The event is already set
+        # on every other platform, so only Windows ever blocks here. Bounded,
+        # because a worker that never returns keeps its thread out of the pool
+        # `_cancel_query` also runs in; a fetch that goes ahead without the
+        # database is no worse off than one on a machine that has none.
+        self._tzdata_ready.wait(timeout=TZDATA_WAIT_SECONDS)
         errors: list[tuple[BaseException, str]] = []
         results: Dict[str, ResultSet] = {}
         # `limit` is the hard limit the queries were executed under, passed back
@@ -1578,11 +1891,24 @@ class Harlequin(AppBase):
         # number of rows fetched known exactly.
         for id_, executed in cursors.items():
             try:
-                results[id_] = fetch(
+                result = results[id_] = fetch(
                     executed, limit=limit, display_limit=self.viewer_max_rows
                 )
             except BaseException as e:
                 errors.append((e, executed.statement.sql))
+                self.query_log.update(
+                    self.logged_rows.pop(id_, None), status="error", error=str(e)
+                )
+            else:
+                # here rather than after the batch, so a cancel part-way
+                # through cannot mark a statement that already returned. Its
+                # own fetch, which is what hsql records too.
+                self.query_log.update(
+                    self.logged_rows.pop(id_, None),
+                    rows=result.fetched_row_count,
+                    truncated=result.truncated,
+                    elapsed_ms=result.elapsed * 1000,
+                )
         # each ResultSet times its own fetch; the app reports the batch,
         # measured from the moment the query was submitted.
         elapsed = time.monotonic() - submitted_at

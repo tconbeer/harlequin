@@ -140,6 +140,72 @@ def report_session_ready(name: str, adapter: str, *, stream: TextIO) -> None:
     )
 
 
+def report_session_expired(
+    name: str, flag: str, seconds: float, *, stream: TextIO
+) -> None:
+    """Say that one of a session's own clocks brought it down.
+
+    On the operator's stream and ahead of the stopped line, so that a terminal
+    someone comes back to says why the session is gone rather than only that
+    it is.
+    """
+    ran_out = (
+        f"has had no request for {format_duration(seconds)}"
+        if flag == "--idle-timeout"
+        else f"has been up for {format_duration(seconds)}"
+    )
+    note(
+        f"session {name!r} {ran_out}, so it is stopping ({flag}). "
+        f"Pass `{flag} 0` for a session that runs until something stops it.",
+        stream=stream,
+    )
+
+
+def report_transaction_mode(name: str, mode: str, *, stream: TextIO) -> None:
+    """Say that a session is not in the transaction mode it connected in.
+
+    The mode is the adapter's own Auto/Manual setting rather than a statement
+    about open work, so this reports the setting and nothing more. On the
+    caller's stream, and every time rather than once, because every request
+    after the change runs under it.
+    """
+    note(
+        f"session {name!r} is in transaction mode {mode!r}, which is not the "
+        f"one it connected in. Every request runs under it until the session "
+        f"is told otherwise; `{PROGRAM} --session {name} --session-reset` "
+        f"reconnects it in the mode it started in.",
+        stream=stream,
+    )
+
+
+def report_secret_on_a_server_command_line(named: Sequence[str], *, name: str) -> None:
+    """Warn that a credential typed beside `--serve` is visible for hours.
+
+    The same flag on a one-shot invocation is in `ps` for a third of a second;
+    on a session it is there for as long as the session runs, which is what
+    makes it worth saying.
+    """
+    note(
+        f"{', '.join(named)} put a secret on this command line, and a session's "
+        f"command line is readable in `ps` by every process on this machine for "
+        f"as long as the session runs. A profile keeps it out of the process "
+        f"table: '{PROGRAM} --serve {name} -P PROFILE'."
+    )
+
+
+def format_duration(seconds: float) -> str:
+    """A number of seconds the way a person writes one: `45s`, `30m`, `8h`.
+
+    Whole units only, and the largest that divides it, because this prints a
+    knob's value back at whoever set it and `0.5h` is not how anyone spells
+    half an hour.
+    """
+    for size, unit in ((3600, "h"), (60, "m")):
+        if seconds >= size and seconds % size == 0:
+            return f"{seconds / size:g}{unit}"
+    return f"{seconds:g}s"
+
+
 def report_session_stopped(name: str, requests: int, *, stream: TextIO) -> None:
     note(
         f"session {name!r} stopped after {requests} "
@@ -151,6 +217,31 @@ def report_session_stopped(name: str, requests: int, *, stream: TextIO) -> None:
 def report_request(number: int, code: int, elapsed_ms: int, *, stream: TextIO) -> None:
     """One line per request answered, so a foreground server shows its work."""
     note(f"request {number}: exit {code} in {elapsed_ms}ms", stream=stream)
+
+
+def report_status(code: int, *, stream: TextIO) -> None:
+    """One line per status request, beside the one per request."""
+    note(f"--session-status: exit {code}", stream=stream)
+
+
+def report_cancel(outcome: str, *, stream: TextIO) -> None:
+    """One line per cancel, beside the one per request."""
+    note(f"cancel: {outcome}", stream=stream)
+
+
+def report_cancel_unsupported(adapter: str, session: str, *, stream: TextIO) -> None:
+    """Say that the query outlived the caller who gave up on it.
+
+    On the caller's stderr, because the alternative is someone who pressed
+    Ctrl-C, got their prompt back, and cannot work out why the next
+    invocation waits.
+    """
+    note(
+        f"{adapter} does not implement query cancellation, so the query is "
+        f"still running on session {session!r}; it holds the session until it "
+        f"finishes. `{PROGRAM} --session {session} --session-status` says when.",
+        stream=stream,
+    )
 
 
 def report_peer_refused(uid: int, *, stream: TextIO) -> None:
@@ -300,6 +391,21 @@ def report_limit_ignored(mode: str) -> None:
     )
 
 
+def report_history_not_narrowed(ssh_host: str) -> None:
+    """Say that a tunneled connection's history is not filtered to it.
+
+    A tunneled database is logged under what its tunnel resolved, which only
+    starting `ssh` can say -- and a history mode that opened a tunnel to read a
+    local file would be connecting after all. Silence would read as a database
+    that had run nothing.
+    """
+    note(
+        f"this connection is reached through {ssh_host}, and naming which "
+        "database that is means opening the tunnel, so the history below is "
+        "every connection rather than that one"
+    )
+
+
 def report_document_format_ignored(mode: str, format_name: str) -> None:
     """Say that `--format` does not reach a mode that writes a document.
 
@@ -321,6 +427,11 @@ def report_fixed_format_ignored(mode: str, format_name: str, *, written: str) ->
     format to select. Silence would read as a format that was applied.
     """
     note(f"{mode} writes {written}, so --format {format_name} had no effect")
+
+
+def report_query_log_failure(message: str) -> None:
+    """Say that this run was not recorded in the query history."""
+    note(message)
 
 
 def report_written(paths: Sequence[Path]) -> None:
