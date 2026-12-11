@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Features
+
+- For DuckDB, the Run Query Bar now shows a progress bar while a query runs. Other adapters can report progress by implementing `HarlequinConnection.query_progress()` and setting `IMPLEMENTS_QUERY_PROGRESS` ([#700](https://github.com/tconbeer/harlequin/issues/700)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes

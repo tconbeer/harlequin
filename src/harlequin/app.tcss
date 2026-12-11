@@ -189,6 +189,25 @@ RunQueryBar Horizontal#run_buttons {
     align-horizontal: right;
 }
 
+RunQueryBar ProgressBar {
+    width: 1fr;
+    max-width: 27;
+    height: 1;
+    padding: 0 1;
+    &.hidden {
+        display: none;
+    }
+    Bar {
+        width: 1fr;
+        &> .bar--bar {
+            color: $primary;
+        }
+        &> .bar--complete {
+            color: $primary;
+        }
+    }
+}
+
 RunQueryBar Input {
     border: none;
     padding: 0;
