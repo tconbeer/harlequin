@@ -575,11 +575,15 @@ class HarlequinSqliteAdapter(HarlequinAdapter):
 
         init_msg = ""
         if self.init_path is not None and not self.no_init:
+            # deferred so importing the adapter loads no SQL grammar
+            from harlequin.statements import split
+
             init_script = self._read_init_script(self.init_path)
             count = 0
             for command in self._split_script(init_script):
                 rewritten_command = self._rewrite_init_command(command)
-                for cmd in rewritten_command.split(";"):
+                for statement in split(rewritten_command):
+                    cmd = statement.sql
                     if cmd.strip():
                         try:
                             conn.execute(cmd)
@@ -636,18 +640,28 @@ Connected to database `{primary_db}`
         lines = script.splitlines()
         commands: list[str] = []
         i = 0
+        in_block_comment = False
         for j, line in enumerate(lines):
-            if line.startswith("."):
+            stripped = line.strip()
+            if in_block_comment:
+                if "*/" in stripped:
+                    in_block_comment = False
+                continue
+            if stripped.startswith("/*"):
+                if "*/" not in stripped[2:]:
+                    in_block_comment = True
+                continue
+            if stripped.startswith("."):
                 commands.append("\n".join(lines[i:j]))
-                commands.append(line)
+                commands.append(stripped)
                 i = j + 1
             # queries can be terminated by / or "go" on a line
             # by itself
-            elif line in ("/", "go"):
+            elif stripped in ("/", "go"):
                 commands.append("\n".join(lines[i:j]))
                 i = j + 1
         commands.append("\n".join(lines[i:]))
-        return [command.strip() for command in commands if command]
+        return [command.strip() for command in commands if command.strip()]
 
     @classmethod
     def _rewrite_init_command(cls, command: str) -> str:
