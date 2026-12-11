@@ -692,9 +692,12 @@ Connected to database `{primary_db}`
         if not args:
             raise sqlite3.ProgrammingError("Could not execute .load with no args.")
         elif len(args) == 1:
-            return f"select load_extension('{args[0]}');"
+            path = args[0].replace("'", "''")
+            return f"select load_extension('{path}');"
         elif len(args) == 2:
-            return f"select load_extension('{args[0]}', '{args[1]}');"
+            path = args[0].replace("'", "''")
+            entry_point = args[1].replace("'", "''")
+            return f"select load_extension('{path}', '{entry_point}');"
         else:
             raise sqlite3.ProgrammingError(
                 f"Could not execute .load with following args: {args}"
