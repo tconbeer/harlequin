@@ -515,18 +515,25 @@ class HarlequinSqliteAdapter(HarlequinAdapter):
                     ) from e
         primary_db, *other_dbs = db_uris
         try:
+            # Python < 3.12 lacks Connection.autocommit, so HarlequinSqliteConnection
+            # exposes no transaction mode; use isolation_level=None so writes commit.
+            isolation_level = (
+                self.isolation_level
+                if hasattr(sqlite3.Connection, "autocommit")
+                else None
+            )
             conn = sqlite3.connect(
                 database=primary_db,
                 timeout=self.lock_timeout,
                 detect_types=self.detect_types,
-                isolation_level=self.isolation_level,
+                isolation_level=isolation_level,
                 cached_statements=self.cached_statements,
                 check_same_thread=False,
                 uri=True,
             )
-            # sqlite won't error on connect if you open a file that isn't a sqlite db
-            # running pragma database_list will raise, though:
-            _ = conn.execute("pragma database_list")
+            # sqlite won't error on connect if you open a file that isn't a sqlite db;
+            # pragma schema_version reads the header and raises on all SQLite versions.
+            _ = conn.execute("pragma schema_version")
         except sqlite3.Error as e:
             if "file is not a database" in (msg := str(e)):
                 msg = (

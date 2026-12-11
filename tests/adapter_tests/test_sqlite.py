@@ -538,3 +538,26 @@ def test_transaction_mode() -> None:
     assert conn.transaction_mode.label == "Manual"
     assert conn.toggle_transaction_mode()
     assert conn.transaction_mode.label == "Auto"
+
+
+def test_writes_commit_in_default_auto_mode(tmp_path: Path) -> None:
+    db_path = tmp_path / "writes.db"
+    with sqlite3.connect(db_path) as setup:
+        setup.execute("create table t (x integer)")
+        setup.commit()
+
+    conn = HarlequinSqliteAdapter([str(db_path)], no_init=True).connect()
+    conn.execute("insert into t values (1)")
+    conn.close()
+
+    with sqlite3.connect(db_path) as verify:
+        assert verify.execute("select count(*) from t").fetchone() == (1,)
+
+
+def test_non_database_file_raises_with_duckdb_hint(tmp_path: Path) -> None:
+    junk_path = tmp_path / "junk.db"
+    junk_path.write_text("not a database\n" * 200)
+
+    with pytest.raises(HarlequinConnectionError) as exc_info:
+        _ = HarlequinSqliteAdapter([str(junk_path)], no_init=True).connect()
+    assert "harlequin -a duckdb" in str(exc_info.value)
