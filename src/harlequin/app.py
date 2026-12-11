@@ -455,6 +455,11 @@ class Harlequin(AppBase):
             query_limit=self.query_limit,
             classes="non-responsive",
             show_cancel_button=self.adapter.IMPLEMENTS_CANCEL,
+            query_progress=(
+                self._get_query_progress
+                if self.adapter.IMPLEMENTS_QUERY_PROGRESS
+                else None
+            ),
         )
         self.footer = Footer(show_command_palette=False)
 
@@ -799,6 +804,9 @@ class Harlequin(AppBase):
                 header=header,
                 error=worker_error,
             )
+        elif worker_name == "_fetch_progress":
+            # progress is cosmetic; a failure leaves the bar hidden
+            return
         elif worker_name == "toggle_transaction_mode":
             self._push_error_modal(
                 title="Transaction Error",
@@ -1689,6 +1697,13 @@ class Harlequin(AppBase):
                 limit=limit,
             )
         )
+
+    def _get_query_progress(self) -> float | None:
+        """Runs on a worker thread, so it never touches a widget."""
+        connection = self.connection
+        if connection is None:
+            return None
+        return connection.query_progress()
 
     @work(
         thread=True,

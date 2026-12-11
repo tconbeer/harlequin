@@ -103,6 +103,20 @@ class HarlequinConnection(ABC):
         """
         return None
 
+    def query_progress(self) -> float | None:
+        """
+        Returns how far the in-flight query has progressed, as a fraction from
+        0.0 to 1.0, or None if there is no query or its progress is unknown.
+
+        Harlequin calls this repeatedly from a worker thread, while `execute` or
+        a cursor's `fetchall` is running on another, so it must be cheap and
+        safe to call at any time.
+
+        After implementing this method, set the adapter class variable
+        IMPLEMENTS_QUERY_PROGRESS to True to show a progress bar in the Harlequin UI.
+        """
+        return None
+
     @abstractmethod
     def get_catalog(self) -> Catalog:
         """
@@ -252,6 +266,7 @@ class HarlequinAdapter(ABC):
     """DEPRECATED. Adapter Copy formats are now ignored by Harlequin."""
     IMPLEMENTS_CANCEL = False
     IMPLEMENTS_CATALOG_SEARCH = False
+    IMPLEMENTS_QUERY_PROGRESS = False
     IMPLEMENTS_READ_ONLY = False
     IMPLEMENTS_VALIDATE_SQL = False
     ADAPTER_DETAILS: str | None = None

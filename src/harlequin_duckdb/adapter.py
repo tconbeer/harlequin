@@ -276,6 +276,17 @@ class DuckDbConnection(HarlequinConnection):
     def cancel(self) -> None:
         self.conn.interrupt()
 
+    def query_progress(self) -> float | None:
+        try:
+            percentage = self.conn.query_progress()
+        except duckdb.Error as e:
+            if _RESOURCE_IN_USE is not None and isinstance(e, _RESOURCE_IN_USE):
+                return None
+            raise
+        if percentage < 0:
+            return None
+        return min(percentage / 100, 1.0)
+
     def _sql(self, query: str) -> duckdb.DuckDBPyRelation | None:
         """`query` as a relation, interrupting a query another thread is running.
 
@@ -476,6 +487,7 @@ class DuckDbAdapter(HarlequinAdapter):
     ADAPTER_OPTIONS = DUCKDB_OPTIONS
     COPY_FORMATS = None
     IMPLEMENTS_CANCEL = True
+    IMPLEMENTS_QUERY_PROGRESS = True
     IMPLEMENTS_CATALOG_SEARCH = True
     IMPLEMENTS_READ_ONLY = True
     IMPLEMENTS_VALIDATE_SQL = True
@@ -539,6 +551,9 @@ class DuckDbAdapter(HarlequinAdapter):
                 database=f"{primary_db}{token}{saas}",
                 read_only=self.read_only,
                 config=config,
+            )
+            connection.execute(
+                "set enable_progress_bar = true; set enable_progress_bar_print = false"
             )
             for db in other_dbs:
                 connection.execute(
