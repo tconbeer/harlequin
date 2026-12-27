@@ -74,6 +74,7 @@ adbc = ["harlequin-adbc"]
 cassandra = ["harlequin-cassandra"]
 nebulagraph = ["harlequin-nebulagraph"]
 chdb = ["harlequin-chdb"]
+sqlite-ssh = ["harlequin-sqlite-ssh"]
 
 
 [dependency-groups]
