@@ -68,7 +68,7 @@ def load_adapter(name: str) -> type[HarlequinAdapter]:
     ep = matches[-1]  # last one wins, to agree with load_adapter_plugins()
     try:
         return cast("type[HarlequinAdapter]", ep.load())
-    except ImportError as e:
+    except Exception as e:
         raise HarlequinConfigError(
             f"Could not load the installed plug-in named {ep.name}.\n\n{e}",
             title="Harlequin could not load your adapter.",
@@ -117,12 +117,12 @@ def _load_plugins(
     for ep in eps:
         try:
             ep_class = ep.load()
-        except ImportError as e:
+        except Exception as e:
             # stderr, not stdout: a plug-in failing to load must not end up in
             # piped output.
             print(
                 f"Harlequin could not load the installed plug-in named "
-                f"{e.name}.\n\n{e}",
+                f"{ep.name}.\n\n{e}",
                 file=sys.stderr,
             )
         else:
