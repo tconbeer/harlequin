@@ -42,6 +42,11 @@ class ColumnCatalogItem(InteractiveCatalogItem["DuckDbConnection"]):
             label=label,
             type_label=type_label,
             type_name=type_name,
+            completion_value=(
+                parent.connection.completion_value_for(label)
+                if parent.connection is not None
+                else None
+            ),
             connection=parent.connection,
             parent=parent,
             loaded=True,
@@ -96,6 +101,11 @@ class ViewCatalogItem(RelationCatalogItem):
             label=label,
             type_label="v",
             type_name=type_name,
+            completion_value=(
+                parent.connection.completion_value_for(label)
+                if parent.connection is not None
+                else None
+            ),
             connection=parent.connection,
             parent=parent,
         )
@@ -122,6 +132,11 @@ class TableCatalogItem(RelationCatalogItem):
             label=label,
             type_label="t",
             type_name=type_name,
+            completion_value=(
+                parent.connection.completion_value_for(label)
+                if parent.connection is not None
+                else None
+            ),
             connection=parent.connection,
             parent=parent,
         )
@@ -148,6 +163,11 @@ class TempTableCatalogItem(TableCatalogItem):
             label=label,
             type_label="tmp",
             type_name=type_name,
+            completion_value=(
+                parent.connection.completion_value_for(label)
+                if parent.connection is not None
+                else None
+            ),
             connection=parent.connection,
             parent=parent,
         )
@@ -174,6 +194,11 @@ class SchemaCatalogItem(InteractiveCatalogItem["DuckDbConnection"]):
             label=label,
             type_label="sch",
             type_name="schema",
+            completion_value=(
+                parent.connection.completion_value_for(label)
+                if parent.connection is not None
+                else None
+            ),
             connection=parent.connection,
             parent=parent,
         )
@@ -229,6 +254,7 @@ class DatabaseCatalogItem(InteractiveCatalogItem["DuckDbConnection"]):
             label=label,
             type_label="db",
             type_name="database",
+            completion_value=connection.completion_value_for(label),
             connection=connection,
         )
 

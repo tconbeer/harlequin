@@ -208,3 +208,36 @@ def test_one_character_does_not_fuzzy_match(word_completer: WordCompleter) -> No
     word_completer.update_buffer_symbols(BufferSymbols(names=("my_col",)))
     assert "my_col" not in {label for (label, _), _ in word_completer("c")}
     assert "my_col" in {label for (label, _), _ in word_completer("co")}
+
+
+def test_catalog_completion_uses_completion_value() -> None:
+    catalog = Catalog(
+        items=[
+            CatalogItem(
+                qualified_identifier='"main"."my table"',
+                query_name='"main"."my table"',
+                label="my table",
+                type_label="t",
+                completion_value='"my table"',
+            )
+        ]
+    )
+    completer = WordCompleter([], [], [], [])
+    completer.update_catalog(catalog)
+    assert completer("my")[0][1] == '"my table"'
+
+
+def test_catalog_completion_defaults_to_label() -> None:
+    catalog = Catalog(
+        items=[
+            CatalogItem(
+                qualified_identifier='"main"."orders"',
+                query_name='"main"."orders"',
+                label="orders",
+                type_label="t",
+            )
+        ]
+    )
+    completer = WordCompleter([], [], [], [])
+    completer.update_catalog(catalog)
+    assert completer("ord")[0][1] == "orders"

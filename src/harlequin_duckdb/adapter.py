@@ -37,6 +37,7 @@ from harlequin_duckdb.catalog import (
 )
 from harlequin_duckdb.cli_options import DUCKDB_OPTIONS
 from harlequin_duckdb.completions import get_completion_data
+from harlequin_duckdb.quoting import quote_identifier_for_completion
 
 if TYPE_CHECKING:
     from textual_fastdatatable.backend import AutoBackendType
@@ -252,6 +253,21 @@ class DuckDbConnection(HarlequinConnection):
     def __init__(self, conn: duckdb.DuckDBPyConnection, init_message: str = "") -> None:
         self.conn: duckdb.DuckDBPyConnection = conn
         self.init_message = init_message
+        self._reserved_keywords: set[str] | None = None
+
+    def completion_value_for(self, name: str) -> str | None:
+        if self._reserved_keywords is None:
+            self._reserved_keywords = {
+                row[0].casefold()
+                for row in self.conn.execute(
+                    """
+                    select keyword_name
+                    from duckdb_keywords()
+                    where keyword_category = 'reserved'
+                    """
+                ).fetchall()
+            }
+        return quote_identifier_for_completion(name, self._reserved_keywords)
 
     def execute(self, query: str) -> DuckDbCursor | None:
         try:

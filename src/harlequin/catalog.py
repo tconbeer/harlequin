@@ -41,6 +41,8 @@ class CatalogItem:
         type_name (str | None): The full type of this object, spelled the way
             this database spells it, e.g. "DECIMAL(18,2)" for a column or
             "BASE TABLE" for a table. None if the adapter does not know it.
+        completion_value (str | None): The item's own name as it should be
+            inserted by autocomplete. None uses the item's label.
     """
 
     qualified_identifier: str
@@ -49,6 +51,7 @@ class CatalogItem:
     type_label: str
     children: list["CatalogItem"] = field(default_factory=list)
     type_name: str | None = None
+    completion_value: str | None = None
 
 
 CatalogSearchKind = Literal["relations", "columns", "all"]

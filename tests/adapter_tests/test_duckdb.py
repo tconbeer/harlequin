@@ -260,6 +260,31 @@ def test_get_catalog(tiny_duck: Path, small_duck: Path) -> None:
                 ]
 
 
+def test_catalog_completion_values_quote_required_identifiers() -> None:
+    conn = DuckDbConnection(duckdb.connect(":memory:"))
+    conn.execute('create schema "my schema"')
+    conn.execute(
+        'create table "my schema"."order" ("my column" integer, ordinary integer)'
+    )
+
+    (database_item,) = conn.get_catalog().items
+    assert isinstance(database_item, InteractiveCatalogItem)
+    schema_item = next(
+        schema
+        for schema in database_item.fetch_children()
+        if schema.label == "my schema"
+    )
+    assert isinstance(schema_item, InteractiveCatalogItem)
+    (table_item,) = schema_item.fetch_children()
+    assert isinstance(table_item, InteractiveCatalogItem)
+    columns = {item.label: item for item in table_item.fetch_children()}
+
+    assert schema_item.completion_value == '"my schema"'
+    assert table_item.completion_value == '"order"'
+    assert columns["my column"].completion_value == '"my column"'
+    assert columns["ordinary"].completion_value is None
+
+
 def test_catalog_items_carry_duckdbs_own_type_names(tmp_path: Path) -> None:
     """`type_name` is the full type duckdb spells, which a 1-3 character
     `type_label` cannot carry."""
