@@ -426,6 +426,24 @@ def test_init_script(tiny_sqlite: Path, tmp_path: Path) -> None:
     assert cur.fetchall() == [(2,)]
 
 
+def test_init_script_semicolons_indented_dots_and_block_comments(
+    tmp_path: Path,
+) -> None:
+    script = (
+        "  .bail on\n"
+        "/*\n.open nonexistent.db\n*/\n"
+        "create table t (v text);\n"
+        "insert into t values ('a;b');\n"
+    )
+    script_path = tmp_path / "init.sql"
+    script_path.write_text(script)
+
+    conn = HarlequinSqliteAdapter([":memory:"], init_path=script_path).connect()
+    cur = conn.execute("select v from t")
+    assert cur
+    assert cur.fetchall() == [("a;b",)]
+
+
 def test_rewrite_load(extension_path: Path) -> None:
     cmd = f".load {extension_path.as_posix()}"
     rewritten = HarlequinSqliteAdapter._rewrite_init_command(cmd)
