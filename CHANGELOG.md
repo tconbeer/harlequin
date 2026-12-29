@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- `hsql` no longer reports an internal crash (exit 70) when an installed adapter plug-in fails while importing: `--spec` and `--info` still report the rest of the installation and exit 0, and naming the broken adapter is a usage error (exit 2). Plug-in load warnings now also name the plug-in itself rather than a missing dependency module ([#1263](https://github.com/tconbeer/harlequin/issues/1263)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes
