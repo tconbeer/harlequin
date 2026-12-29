@@ -138,15 +138,16 @@ class DuckDbCursor(HarlequinCursor):
     ) -> None:
         self.conn = conn
         self.relation = relation
-
-    def columns(self) -> list[tuple[str, str]]:
-        return list(
+        self._columns = list(
             zip(
-                self.relation.columns,
-                map(self.conn._short_column_type, self.relation.dtypes),
+                relation.columns,
+                map(conn._short_column_type, relation.dtypes),
                 strict=False,
             )
         )
+
+    def columns(self) -> list[tuple[str, str]]:
+        return self._columns.copy()
 
     def set_limit(self, limit: int) -> HarlequinCursor:
         try:

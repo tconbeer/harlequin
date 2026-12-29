@@ -200,15 +200,11 @@ async def test_infinity_timestamp(
 
 
 @pytest.mark.asyncio
-async def test_the_viewer_cap_is_a_soft_one(
+async def test_the_viewer_cap_limits_fetched_rows(
     duckdb_adapter: type[HarlequinAdapter],
     wait_for_workers: Callable[[Harlequin], Awaitable[None]],
 ) -> None:
-    """Everything is fetched and the viewer holds the first N.
-
-    Which is why it can report the exact total it is showing a part of --
-    unlike the Run Query Bar's limit, where the rest was never fetched.
-    """
+    """A huge logical result fetches only the configured viewer cap."""
     app = Harlequin(
         duckdb_adapter([":memory:"], no_init=True),
         connection_hash="capped",
@@ -217,12 +213,16 @@ async def test_the_viewer_cap_is_a_soft_one(
     async with app.run_test() as pilot:
         await wait_for_workers(app)
         editor = await wait_for_editor(pilot, app)
-        editor.text = "select * from range(100)"
+        columns = ", ".join(f"a.i AS c{index}" for index in range(30))
+        editor.text = (
+            f"SELECT {columns} "
+            "FROM range(857) AS a(i), range(857) AS b(j), range(857) AS c(k)"
+        )
         await pilot.press("ctrl+j")
         table = await wait_for_any_table(pilot, app)
         assert table.row_count == 10
-        assert table.fetched_row_count == 100
-        assert table.fetch_truncated is False
+        assert table.fetched_row_count == 10
+        assert table.fetch_truncated is True
         assert app.results_viewer.border_title == (
-            "Query Results (Showing 10 of 100 Records)"
+            "Query Results (Showing 10 of >10 Records)"
         )

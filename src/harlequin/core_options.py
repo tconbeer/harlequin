@@ -902,7 +902,7 @@ CORE_OPTIONS: Sequence[CoreOption] = (
             "default": DEFAULT_VIEWER_MAX_ROWS,
             "type": click.IntRange(min=UNLIMITED),
             "help": (
-                "Set the maximum number of rows that can be loaded into "
+                "Set the maximum number of rows fetched for and loaded into "
                 "Harlequin's Results Viewer. Set to -1 for no limit. Default is "
                 f"{DEFAULT_VIEWER_MAX_ROWS:,}"
             ),
