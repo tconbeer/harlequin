@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import duckdb
 import pytest
 
 from harlequin.catalog import Catalog, CatalogItem, InteractiveCatalogItem
 from harlequin.exception import HarlequinConnectionError, HarlequinQueryError
-from harlequin_duckdb.adapter import DuckDbAdapter, DuckDbConnection
+from harlequin_duckdb.adapter import (
+    _RESOURCE_IN_USE,
+    DuckDbAdapter,
+    DuckDbConnection,
+)
 from tests.waiting import wait_until
 
 
@@ -686,3 +692,85 @@ def test_every_statement_runs_before_any_is_fetched() -> None:
     assert plan is not None and plan.relation.fetchall()
     assert deleted is not None and len(deleted.relation.fetchall()) == 99990
     assert count is not None and count.relation.fetchall() == [(10,)]
+
+
+def test_query_progress_is_none_when_no_query_runs() -> None:
+    conn = DuckDbAdapter([":memory:"], no_init=True).connect()
+    assert conn.query_progress() is None
+
+
+def test_progress_bar_settings_do_not_print_into_the_terminal() -> None:
+    conn = DuckDbAdapter([":memory:"], no_init=True).connect()
+    settings = conn.conn.execute(
+        "select current_setting('enable_progress_bar'),"
+        " current_setting('enable_progress_bar_print')"
+    ).fetchall()
+    assert settings == [(True, False)]
+
+
+@pytest.mark.parametrize(
+    ("percentage", "expected"),
+    [(-1.0, None), (0.0, 0.0), (42.0, 0.42), (100.0, 1.0), (100.5, 1.0)],
+)
+def test_query_progress_is_a_fraction(
+    percentage: float, expected: float | None
+) -> None:
+    conn = DuckDbAdapter([":memory:"], no_init=True).connect()
+    conn.conn = MagicMock(query_progress=MagicMock(return_value=percentage))
+    assert conn.query_progress() == expected
+
+
+def test_polling_progress_does_not_disturb_a_running_query() -> None:
+    conn = DuckDbAdapter([":memory:"], no_init=True).connect()
+    conn.conn.execute(
+        "set progress_bar_time = 0;"
+        "create table t as select range a, random() r from range(30_000_000)"
+    ).fetchall()
+    query = (
+        "select a % 1000 g, count(*), sum(sqrt(r) * sin(r) + cos(r) * ln(r + 1)"
+        " + atan(r * a) + tan(r) + sinh(r) + cosh(r) + tanh(r)) from t group by g"
+    )
+    saw_fraction = False
+    for _ in range(3):
+        result, saw_fraction = _run_while_polling(conn, query)
+        assert result is not None
+        if saw_fraction:
+            break
+    assert saw_fraction
+
+
+def _run_while_polling(connection: DuckDbConnection, query: str) -> tuple[object, bool]:
+    """Run `query` through the adapter's path, polling progress every 10 ms."""
+    results: list[object] = []
+
+    def run_query() -> None:
+        cursor = connection.execute(query)
+        assert cursor is not None
+        cursor.set_limit(500)
+        results.append(cursor.fetchall())
+
+    worker = threading.Thread(target=run_query, daemon=True)
+    worker.start()
+    saw_fraction = False
+    deadline = time.monotonic() + 60
+    while worker.is_alive() and time.monotonic() < deadline:
+        progress = connection.query_progress()
+        saw_fraction = saw_fraction or (progress is not None and 0 < progress < 1)
+        time.sleep(0.01)
+    worker.join(timeout=60)
+    assert not worker.is_alive()
+    assert len(results) == 1
+    return results[0], saw_fraction
+
+
+@pytest.mark.skipif(
+    not hasattr(duckdb, "ResourceInUseException"),
+    reason="before duckdb 2, a busy connection is not refused",
+)
+def test_query_progress_is_none_when_the_connection_is_in_use() -> None:
+    conn = DuckDbAdapter([":memory:"], no_init=True).connect()
+    assert _RESOURCE_IN_USE is not None
+    conn.conn = MagicMock(
+        query_progress=MagicMock(side_effect=_RESOURCE_IN_USE("busy"))
+    )
+    assert conn.query_progress() is None

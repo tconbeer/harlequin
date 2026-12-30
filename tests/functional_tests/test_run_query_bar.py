@@ -1,13 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import sys
-from typing import Awaitable, Callable
+import threading
+from typing import Any, Awaitable, Callable
+from unittest.mock import patch
 
 import pytest
 from textual.message import Message
 
+import harlequin.app
 from harlequin import Harlequin
 from harlequin.adapter import HarlequinAdapter
+from harlequin.app import QuerySubmitted
+from harlequin.components.run_query_bar import MAX_PROGRESS_FAILURES
+from harlequin.query import fetch
 from tests.functional_tests.helpers import wait_for_any_table, wait_for_editor
 from tests.waiting import wait_for, wait_for_value
 
@@ -201,3 +208,336 @@ async def test_no_configured_limit_leaves_the_box_unchecked(
         assert app.run_query_bar.limit_checkbox.value is False
         assert app.run_query_bar.limit_input.value == "500"
         assert app.run_query_bar.limit_value is None
+
+
+@pytest.mark.asyncio
+async def test_progress_bar_shows_while_a_query_runs_and_hides_after(
+    app: Harlequin,
+) -> None:
+    fetching = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(*args: Any, **kwargs: Any) -> Any:
+        fetching.set()
+        release.wait(timeout=10)
+        return fetch(*args, **kwargs)
+
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        connection = await wait_for_value(
+            pilot, lambda: app.connection, description="the app to connect"
+        )
+        bar = app.run_query_bar
+        progress_bar = bar.progress_bar
+        assert progress_bar.has_class("hidden")
+        with (
+            patch.object(harlequin.app, "fetch", slow_fetch),
+            patch.object(connection, "query_progress", return_value=0.5),
+        ):
+            app.post_message(QuerySubmitted(queries=["select 1 as a;"], limit=None))
+            try:
+                await wait_for(
+                    pilot,
+                    lambda: not progress_bar.has_class("hidden"),
+                    description="the progress bar to show",
+                    interval=0.05,
+                )
+                assert progress_bar.progress == 0.5
+            finally:
+                release.set()
+            await wait_for(
+                pilot,
+                lambda: not bar.has_class("non-responsive"),
+                description="the query to finish",
+            )
+        assert progress_bar.has_class("hidden")
+        assert bar._progress_timer is None
+
+
+@pytest.mark.asyncio
+async def test_progress_bar_hides_when_progress_is_unknown(app: Harlequin) -> None:
+    fetching = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(*args: Any, **kwargs: Any) -> Any:
+        fetching.set()
+        release.wait(timeout=10)
+        return fetch(*args, **kwargs)
+
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        connection = await wait_for_value(
+            pilot, lambda: app.connection, description="the app to connect"
+        )
+        progress_bar = app.run_query_bar.progress_bar
+        with (
+            patch.object(harlequin.app, "fetch", slow_fetch),
+            patch.object(connection, "query_progress", return_value=None) as polled,
+        ):
+            app.post_message(QuerySubmitted(queries=["select 1 as a;"], limit=None))
+            try:
+                await wait_for(
+                    pilot,
+                    lambda: polled.call_count >= 2,
+                    description="progress to be polled",
+                    interval=0.05,
+                )
+                assert progress_bar.has_class("hidden")
+            finally:
+                release.set()
+            await wait_for(
+                pilot,
+                lambda: not app.run_query_bar.has_class("non-responsive"),
+                description="the query to finish",
+            )
+
+
+@pytest.mark.asyncio
+async def test_adapters_without_progress_are_never_polled(
+    app: Harlequin,
+) -> None:
+    fetching = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(*args: Any, **kwargs: Any) -> Any:
+        fetching.set()
+        release.wait(timeout=10)
+        return fetch(*args, **kwargs)
+
+    with patch.object(app.adapter, "IMPLEMENTS_QUERY_PROGRESS", False):
+        async with app.run_test() as pilot:
+            await wait_for_editor(pilot, app)
+            connection = await wait_for_value(
+                pilot, lambda: app.connection, description="the app to connect"
+            )
+            with (
+                patch.object(harlequin.app, "fetch", slow_fetch),
+                patch.object(connection, "query_progress") as polled,
+            ):
+                app.post_message(QuerySubmitted(queries=["select 1 as a;"], limit=None))
+                try:
+                    assert await asyncio.get_running_loop().run_in_executor(
+                        None, fetching.wait, 10
+                    ), "the fetch never started"
+                    await pilot.pause(0.6)
+                finally:
+                    release.set()
+                await wait_for(
+                    pilot,
+                    lambda: not app.run_query_bar.has_class("non-responsive"),
+                    description="the query to finish",
+                )
+            assert polled.call_count == 0
+            assert app.run_query_bar._progress_timer is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_progress_source_is_polled_until_it_keeps_failing(
+    app: Harlequin,
+) -> None:
+    release = threading.Event()
+
+    def slow_fetch(*args: Any, **kwargs: Any) -> Any:
+        release.wait(timeout=10)
+        return fetch(*args, **kwargs)
+
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        connection = await wait_for_value(
+            pilot, lambda: app.connection, description="the app to connect"
+        )
+        bar = app.run_query_bar
+        with (
+            patch.object(harlequin.app, "fetch", slow_fetch),
+            patch.object(
+                connection, "query_progress", side_effect=RuntimeError("busy")
+            ) as polled,
+        ):
+            app.post_message(QuerySubmitted(queries=["select 1 as a;"], limit=None))
+            try:
+                await wait_for(
+                    pilot,
+                    lambda: (
+                        polled.call_count >= MAX_PROGRESS_FAILURES
+                        and bar._progress_timer is None
+                    ),
+                    description="polling to stop",
+                    interval=0.05,
+                )
+                assert polled.call_count == MAX_PROGRESS_FAILURES
+                assert bar.has_class("non-responsive")
+                assert bar.progress_bar.has_class("hidden")
+                assert len(app.screen_stack) == 1
+            finally:
+                release.set()
+            await wait_for(
+                pilot,
+                lambda: not bar.has_class("non-responsive"),
+                description="the query to finish",
+            )
+
+
+@pytest.mark.asyncio
+async def test_one_failed_poll_hides_the_bar_but_polling_continues(
+    app: Harlequin,
+) -> None:
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        bar = app.run_query_bar
+        outcomes: list[Any] = [0.5, RuntimeError("busy"), 0.75]
+
+        def source() -> float | None:
+            outcome = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome  # type: ignore[no-any-return]
+
+        bar.query_progress = source
+        bar.set_not_responsive()
+        try:
+            await wait_for(
+                pilot,
+                lambda: (
+                    bar.progress_bar.progress == 0.5
+                    and not bar.progress_bar.has_class("hidden")
+                ),
+                description="the first poll to show",
+                interval=0.05,
+            )
+            await wait_for(
+                pilot,
+                lambda: (
+                    bar.progress_bar.progress == 0.75
+                    and not bar.progress_bar.has_class("hidden")
+                ),
+                description="polling to resume after a failure",
+                interval=0.05,
+            )
+            assert bar._progress_timer is not None
+        finally:
+            bar.set_responsive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), "50%"])
+async def test_a_non_numeric_progress_hides_the_bar_quietly(
+    app: Harlequin, bad_value: Any
+) -> None:
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        bar = app.run_query_bar
+        calls: list[None] = []
+
+        def source() -> Any:
+            calls.append(None)
+            return bad_value
+
+        bar.query_progress = source
+        bar.set_not_responsive()
+        try:
+            await wait_for(
+                pilot,
+                lambda: len(calls) >= 3,
+                description="progress to be polled",
+                interval=0.05,
+            )
+            assert bar.progress_bar.has_class("hidden")
+            assert bar._progress_timer is not None
+            assert len(app.screen_stack) == 1
+        finally:
+            bar.set_responsive()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_poll_from_one_query_does_not_touch_the_next(
+    app: Harlequin,
+) -> None:
+    async with app.run_test() as pilot:
+        await wait_for_editor(pilot, app)
+        bar = app.run_query_bar
+        polling_a = threading.Event()
+        release_a = threading.Event()
+        calls: list[None] = []
+
+        def source() -> float | None:
+            calls.append(None)
+            if len(calls) == 1:
+                polling_a.set()
+                release_a.wait(timeout=10)
+                return 0.9
+            return 0.2
+
+        shown: list[float] = []
+        real_update = bar.progress_bar.update
+
+        def recording_update(**kwargs: Any) -> None:
+            shown.append(kwargs["progress"])
+            real_update(**kwargs)
+
+        bar.progress_bar.update = recording_update  # type: ignore[method-assign]
+        bar.query_progress = source
+        bar.set_not_responsive()
+        try:
+            assert await asyncio.get_running_loop().run_in_executor(
+                None, polling_a.wait, 10
+            ), "the first poll never started"
+            bar.set_responsive()
+            bar.set_not_responsive()
+            release_a.set()
+            await wait_for(
+                pilot,
+                lambda: (
+                    bar.progress_bar.progress == 0.2
+                    and not bar.progress_bar.has_class("hidden")
+                ),
+                description="the second query's own progress to show",
+                interval=0.05,
+            )
+            assert 0.9 not in shown
+        finally:
+            release_a.set()
+            bar.set_responsive()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [120, 80, 70])
+async def test_progress_bar_leaves_the_cancel_button_in_view(
+    app: Harlequin, width: int
+) -> None:
+    release = threading.Event()
+
+    def slow_fetch(*args: Any, **kwargs: Any) -> Any:
+        release.wait(timeout=10)
+        return fetch(*args, **kwargs)
+
+    async with app.run_test(size=(width, 30)) as pilot:
+        await wait_for_editor(pilot, app)
+        connection = await wait_for_value(
+            pilot, lambda: app.connection, description="the app to connect"
+        )
+        bar = app.run_query_bar
+        with (
+            patch.object(harlequin.app, "fetch", slow_fetch),
+            patch.object(connection, "query_progress", return_value=0.42),
+        ):
+            app.post_message(QuerySubmitted(queries=["select 1 as a;"], limit=None))
+            try:
+                await wait_for(
+                    pilot,
+                    lambda: not bar.progress_bar.has_class("hidden"),
+                    description="the progress bar to show",
+                    interval=0.05,
+                )
+                assert not app.sidebar_hidden
+                assert bar.region.contains_region(bar.cancel_button.region)
+                assert bar.region.contains_region(
+                    bar.limit_input.region.crop_size((7, 1))
+                )
+                assert app.screen.region.contains_region(bar.cancel_button.region)
+            finally:
+                release.set()
+            await wait_for(
+                pilot,
+                lambda: not bar.has_class("non-responsive"),
+                description="the query to finish",
+            )
