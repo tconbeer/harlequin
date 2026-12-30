@@ -53,6 +53,32 @@ def test_cannot_connect(tmp_path: Path, tiny_sqlite: Path) -> None:
         ).connect()
 
 
+def test_read_only_applies_to_file_uris(tmp_path: Path) -> None:
+    db = tmp_path / "ro.db"
+    setup = sqlite3.connect(db)
+    setup.execute("create table t(x)")
+    setup.commit()
+    setup.close()
+    other = tmp_path / "other.db"
+    sqlite3.connect(other).close()
+    uris = [f"{db.as_uri()}", f"{db.as_uri()}?cache=private#frag"]
+    for uri in uris:
+        for kwargs in ({"read_only": True}, {"mode": "ro"}):
+            conn = HarlequinSqliteAdapter([uri, other.as_uri()], **kwargs).connect()
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.conn.execute("insert into t values (1)")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                conn.conn.execute("create table other.t(x)")
+    # an explicit, matching mode in the URI is fine
+    assert HarlequinSqliteAdapter([f"{db.as_uri()}?mode=ro"], read_only=True).connect()
+    # a conflicting mode in the URI is refused
+    for bad in ("?mode=rw", "?mode=rwc", "?%6Dode=rw", "?mode=r%77"):
+        with pytest.raises(HarlequinConnectionError):
+            HarlequinSqliteAdapter([f"{db.as_uri()}{bad}"], read_only=True).connect()
+    with pytest.raises(HarlequinConnectionError):
+        HarlequinSqliteAdapter([f"{db.as_uri()}?mode=rw"], mode="ro").connect()
+
+
 def test_get_databases(tiny_sqlite: Path, tmp_path: Path) -> None:
     new_db = tmp_path / "new.db"
     conn = HarlequinSqliteAdapter((str(tiny_sqlite), str(new_db))).connect()
