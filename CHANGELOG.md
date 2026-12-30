@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- Saving a keymap from the keys editor no longer mutates Harlequin's in-memory bindings, and the error for an invalid key binding now names the right property (`key_display`) ([#1202](https://github.com/tconbeer/harlequin/issues/1202)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes
