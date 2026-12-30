@@ -20,6 +20,9 @@ HSQL = "hsql"
 """The two commands, as a declaration names them."""
 
 DEFAULT_THEME = "harlequin"
+DEFAULT_CODE_EDITOR = "default"
+VALID_CODE_EDITORS = ("default", "vim")
+CODE_EDITOR_HELP = "The code editor to use in the query editor (default or vim)."
 DEFAULT_KEYMAP_NAMES = ["vscode"]
 DEFAULT_VIEWER_MAX_ROWS = 100_000
 
@@ -892,6 +895,17 @@ CORE_OPTIONS: Sequence[CoreOption] = (
             "default": DEFAULT_THEME,
             "show_default": True,
             "help": RuntimeValue("theme_help"),
+        },
+        harlequin=On(),
+    ),
+    CoreOption(
+        name="code_editor",
+        decls=("--code-editor",),
+        kwargs={
+            "default": DEFAULT_CODE_EDITOR,
+            "show_default": True,
+            "type": click.Choice(VALID_CODE_EDITORS, case_sensitive=False),
+            "help": CODE_EDITOR_HELP,
         },
         harlequin=On(),
     ),
