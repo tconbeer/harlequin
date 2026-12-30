@@ -432,6 +432,17 @@ def test_rewrite_load(extension_path: Path) -> None:
     assert rewritten.startswith("select load_extension")
 
 
+def test_rewrite_load_escapes_single_quotes() -> None:
+    assert (
+        HarlequinSqliteAdapter._rewrite_init_command(".load /tmp/Bob's/ext.so")
+        == "select load_extension('/tmp/Bob''s/ext.so');"
+    )
+    assert (
+        HarlequinSqliteAdapter._rewrite_init_command(".load /tmp/Bob's/ext.so fn'1")
+        == "select load_extension('/tmp/Bob''s/ext.so', 'fn''1');"
+    )
+
+
 @pytest.mark.skipif(
     not hasattr(sqlite3.Connection, "enable_load_extension"),
     reason="Not supported on many Pythons.",
