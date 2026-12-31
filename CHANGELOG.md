@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- The Debug Information screen no longer crashes when moving focus with Tab/Shift-Tab (the focus list referenced an unmounted widget id), and Page Up/Page Down now scroll the content instead of a non-scrollable container ([#1201](https://github.com/tconbeer/harlequin/issues/1201)).
+
 ## [2.18.0] - 2026-11-25
 
 ### Bug Fixes
